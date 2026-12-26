@@ -1,0 +1,143 @@
+# Tomato — Build Plan & Checklist
+
+> Working rules: see `instructions.md`. Requirements: `REQUIREMENTS.md`. Test case details: `TEST_CASES.md`.
+
+## Decisions
+- Stack: Python 3.11 + FastAPI (chosen by user).
+- Deploy: Render (chosen by user).
+- AI support: OpenAI-compatible API (chosen by user).
+- Realtime: SSE for order tracking. WebSocket is not needed; an optional one may come later as a bonus.
+- Database tables are created per module, in that module's migration (not all upfront).
+- Tests use separate databases (`TEST_DATABASE_URL`, `TEST_REDIS_URL`), with a guard so they can never point at the main ones (chosen by user).
+- Validation errors return `422` (FastAPI default) with code `VALIDATION_ERROR`.
+
+## Proposed stack
+
+| Concern | Choice | Why |
+|---|---|---|
+| Runtime / framework | Python 3.11 + FastAPI (uv for deps) | Async, Pydantic validation, OpenAPI at `/docs` out of the box |
+| Validation | Pydantic v2 | One source of truth for validation + docs |
+| Database | PostgreSQL via SQLAlchemy 2.0 async + asyncpg, Alembic migrations | Transactions + conditional updates for dispatch safety |
+| Hot state | Redis (`redis.asyncio`): `GEO` for rider positions, ZSET for last-seen, Pub/Sub for realtime fan-out | Cheap 5s pings, nearest-rider search |
+| Queue | arq (asyncio job queue on Redis) | Dispatch jobs, deferred 30s offer-timeout jobs, cron sweeper |
+| Realtime | SSE `GET /api/orders/:id/track` (`sse-starlette`, fed by Redis Pub/Sub) | Simple, works through proxies, scales across instances |
+| AI support | `openai` SDK with tool calling (configurable `base_url`), deterministic fallback when no key | Answers only from tool results |
+| Auth | PyJWT | Role claims in token |
+| Rate limiting | Redis-backed limiter middleware | Bonus |
+| Tests | pytest + pytest-asyncio + httpx, real Postgres/Redis via docker-compose | Race tests need the real locks |
+| Deploy | Render: web service (API) + background worker (arq) from one repo/image, Render Postgres + Render Key Value (Redis), `render.yaml` blueprint | "One deployable with clear modules" |
+
+## Module layout
+
+```
+app/
+  main.py           # FastAPI bootstrap, error handlers, rate limit, routers
+  config.py         # pydantic-settings (EVAL_ENABLED, WEBHOOK_SECRET, JWT_SECRET, OPENAI_*...)
+  db.py / redis.py  # engine/session, redis client
+  models.py         # SQLAlchemy models
+  errors.py         # AppError + single error format
+  auth/             # JWT issue/verify, role dependencies
+  orders/           # routes, service, state machine, idempotency
+  payments/         # webhook signature verify, idempotent processing
+  riders/           # location ingestion, presence, offers listing
+  dispatch/         # enqueue, offer/accept logic, batching, surge
+  tracking/         # SSE gateway, ETA computation, pub/sub
+  support/          # /api/support/ask, LLM tools, delay classifier
+  eval/             # /api/eval/actors (guarded by env flag)
+  worker.py         # arq WorkerSettings: dispatch, offer_timeout, presence_sweep cron
+migrations/         # Alembic
+scripts/simulate.py # 200 orders + 100 moving riders
+tests/              # unit + integration (dispatch races)
+```
+
+## Key design decisions
+
+- **Error format (everywhere):** `{ "error": { "code": "ORDER_NOT_FOUND", "message": "...", "details": {...} } }`
+- **Order states:** `PLACED → ACCEPTED → READY → PICKED_UP → DELIVERED`, plus `CANCELLED`.
+  - Cancel allowed: customer in `PLACED`; restaurant in `PLACED`/`ACCEPTED`; admin up to before `PICKED_UP`.
+  - Who may transition: restaurant `PLACED→ACCEPTED`, `ACCEPTED→READY`; rider `READY→PICKED_UP`, `PICKED_UP→DELIVERED` (only the assigned rider).
+  - `PLACED→ACCEPTED` is **rejected unless `payment_status = PAID`** (M6).
+  - Transition enforced with a conditional `UPDATE ... WHERE id=$1 AND status=$from` so concurrent requests can't both win.
+- **Idempotent order creation:** `idempotency_keys(customer_id, key, request_hash, response)` unique; same key + same body → replay the stored response; same key + different body → `409`.
+- **Payments webhook:** verify `X-Signature` (`t=..,v1=..`) with HMAC-SHA256 over `"<t>.<raw body>"`, constant-time compare, reject if the timestamp is older than 5 minutes. `payment_events.id` is the primary key, so a duplicate delivery is a no-op `200`. Amount must match the order total.
+- **Rider location:** `GEOADD riders:geo`, `ZADD riders:lastseen <ts>`, latest position in a hash; optionally sample to Postgres for history. A sweeper runs every 5s and sets riders silent for over 60s offline, removing them from the GEO set.
+- **Dispatch (M4):**
+  1. Order hits `READY`, which enqueues a `dispatch` job (never in the HTTP request).
+  2. Worker runs `GEOSEARCH` within the radius, sorted by distance, filters online riders with `active_load < capacity` that haven't already been offered this order.
+  3. Creates an offer (`offers` table, **partial unique index: one PENDING offer per order**) and schedules a 30s delayed `offer-timeout` job.
+  4. On timeout or reject, the offer is marked `EXPIRED` and dispatch re-runs for the next rider. If nobody is free, retry with backoff.
+  5. **Accept** runs in one transaction:
+     - `UPDATE offers SET status='ACCEPTED' WHERE id=$1 AND rider_id=$2 AND status='PENDING' AND expires_at > now()`
+     - `UPDATE riders SET active_load = active_load + 1 WHERE id=$2 AND active_load < capacity`
+     - `UPDATE orders SET rider_id=$2 WHERE id=$3 AND rider_id IS NULL AND status='READY'`
+     - Any zero-row update rolls back the transaction with `409`. This guarantees one rider per order and never exceeding capacity.
+  6. `DELIVERED`/`CANCELLED` decrements `active_load`.
+- **Tracking (M5):** The SSE stream sends an initial snapshot, then `status`, `location` and `eta` events via the Redis channel `order:<id>`. ETA is haversine distance (rider → restaurant → customer, depending on status) divided by average speed, times a surge/traffic factor, recomputed on each ping. Heartbeats every 15s.
+- **AI support (M7):** Tools: `get_order(id)`, `get_rider_location(order_id)`, `get_order_timeline(id)`, `classify_delay(id)`. The system prompt forbids stating anything that isn't in tool output. Without an LLM key, an intent-router plus templated answers is used from the same tools. The delay classifier is rule-based over the timeline (`RESTAURANT_SLOW`, `NO_RIDER_AVAILABLE`, `RIDER_OFFERS_DECLINED`, `PAYMENT_PENDING`, `RIDER_STATIONARY`, `LONG_DISTANCE`, `ON_TIME`) and is exposed to admins at `GET /api/admin/delays`.
+
+---
+
+## Checklist
+
+### Phase 0 — Setup
+- [x] Local git repo, `uv` project, ruff, pytest (public GitHub repo: still to create)
+- [x] `docker-compose.yml`: Postgres + Redis
+- [x] Config/env loading: `DATABASE_URL`, `REDIS_URL`, `JWT_SECRET`, `WEBHOOK_SECRET`, `EVAL_ENABLED` (other settings are added with the module that needs them)
+- [x] Alembic set up (async, reads `DATABASE_URL` from app config). Tables are added per module.
+- [x] FastAPI app, global exception handlers (single error format, including Pydantic 422s), OpenAPI at `/docs`, `/health` check
+- [x] Tests: U0.1 to U0.8, I0.1, I0.2 (10 passing)
+
+### Phase 1 — Auth & actors (M1)
+- [ ] JWT issue/verify, roles: customer, restaurant, rider, admin
+- [ ] Role and ownership guards (a rider can only ping as themself, etc.)
+- [ ] `POST /api/eval/actors` (enabled only by env flag), returns ids, tokens and capacity exactly as specified
+- [ ] Pydantic validation on every route
+
+### Phase 2 — Orders (M2)
+- [ ] `POST /api/orders` with `Idempotency-Key` (required), computes `total`
+- [ ] State machine module with legal transitions, role permissions and cancellation rules (unit tested)
+- [ ] `POST /api/orders/:id/status` using an atomic conditional update and writing an `order_events` row
+- [ ] `GET /api/orders/:id` returning `id`, `status`, `total`, rider and ETA, with ownership checks
+
+### Phase 3 — Payments (M6)
+- [ ] `POST /api/payments/webhook`: raw-body capture, signature check, timestamp tolerance
+- [ ] Idempotent by event `id`; marks the order `PAID`
+- [ ] Block `PLACED→ACCEPTED` until paid
+
+### Phase 4 — Rider locations (M3)
+- [ ] `POST /api/riders/:id/location` writes Redis GEO, last-seen and current position
+- [ ] Offline sweeper (60s silence)
+- [ ] Publish location to the rider's active orders' channels
+
+### Phase 5 — Dispatch (M4)
+- [ ] arq jobs: `dispatch_order`, `offer_timeout` (deferred 30s), `presence_sweep` (cron)
+- [ ] Nearest-available-rider selection within a radius (with expanding radius as fallback)
+- [ ] Offer creation + 30s expiry, then move to the next rider
+- [ ] `GET /api/riders/:id/offers`
+- [ ] `POST /api/riders/:id/offers/:offerId/accept` (transactional, race-safe)
+- [ ] Load decrement on deliver/cancel
+
+### Phase 6 — Live tracking (M5)
+- [ ] `GET /api/orders/:id/track` SSE (auth via header or `?token=`)
+- [ ] Snapshot, then status, location and ETA events; heartbeats
+- [ ] ETA service
+
+### Phase 7 — AI support (M7)
+- [ ] `POST /api/support/ask` with tool-calling loop
+- [ ] Grounding guardrails and a deterministic fallback
+- [ ] Delay classifier and admin endpoint
+
+### Phase 8 — Tests & simulator (G1, G2)
+- [ ] Unit: state machine, signature verification, ETA, idempotency
+- [ ] Integration: 20 riders accepting the same offer concurrently (exactly one wins); a capacity-2 rider with 5 concurrent accepts (max 2); parallel dispatch workers on the same order; webhook replay
+- [ ] `scripts/simulate.py`: 200 orders, 100 riders moving with pings every 5s, auto-accept, summary stats
+
+### Phase 9 — Bonus
+- [ ] Batching: offer a second order to a rider already carrying one if the pickup is near and the drop is roughly on route (capacity permitting)
+- [ ] Surge: demand/supply ratio per zone widens the radius, raises the ETA factor and prioritises lower-load riders
+- [ ] Rate limiting (Redis fixed-window middleware per token/IP), with a higher limit for location pings
+
+### Phase 10 — Docs & deploy
+- [ ] README: architecture diagram, run locally, env vars, SSE contract, state machine, race-safety explanation
+- [ ] Dockerfile + `render.yaml` (web + worker + Postgres + Key Value); set `EVAL_ENABLED=true` and `WEBHOOK_SECRET=whsec_aiopen_r2_test`
+- [ ] Smoke test the deployed URL against the exact test-hook contract
