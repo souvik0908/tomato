@@ -17,11 +17,11 @@ from sqlalchemy import pool
 from sqlalchemy.engine import Connection
 from sqlalchemy.ext.asyncio import create_async_engine
 
+# Import every models module so its tables are registered on Base.metadata.
+# Add a line here when a new module gets tables.
+import app.auth.models  # noqa: F401
 from app.config import settings
 from app.db import Base
-
-# Import the models module so every table is registered on Base.metadata.
-# (Added once the first tables exist.)
 
 config = context.config
 if config.config_file_name is not None:

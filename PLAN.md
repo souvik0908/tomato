@@ -9,6 +9,14 @@
 - Realtime: SSE for order tracking. WebSocket is not needed; an optional one may come later as a bonus.
 - Database tables are created per module, in that module's migration (not all upfront).
 - Tests use separate databases (`TEST_DATABASE_URL`, `TEST_REDIS_URL`), with a guard so they can never point at the main ones (chosen by user).
+- **Auth (chosen by user):**
+  - Real `POST /api/auth/register` and `POST /api/auth/login` with email + password. Every other flow (eval hook, admin seed) reuses the same account service.
+  - Storage: one `users` table (email, password hash, role, name, phone) plus `restaurants` (address, lat/lng) and `riders` (capacity) profile tables sharing the user's id.
+  - Register fields: restaurant gives address + lat/lng; rider gives capacity (default 2, max 5); customer gives phone. The delivery address is given per order.
+  - Admins cannot self-register. One admin is created at startup from `ADMIN_EMAIL` / `ADMIN_PASSWORD` in `.env` if it doesn't exist yet.
+  - Tokens: access JWT (15 min) + refresh token (30 days), both configurable in `.env`. Refresh tokens are stored hashed in Postgres, rotated on every refresh, and revoked on logout.
+  - IDs are UUIDs.
+  - Eval hook: actors are placed randomly within 2 km of `near`. `token` is an access token with its own longer lifetime (`EVAL_TOKEN_MINUTES`, default 24h), and each actor also gets a `refresh_token`.
 - Validation errors return `422` (FastAPI default) with code `VALIDATION_ERROR`.
 
 ## Proposed stack
@@ -88,10 +96,15 @@ tests/              # unit + integration (dispatch races)
 - [x] Tests: U0.1 to U0.8, I0.1, I0.2 (10 passing)
 
 ### Phase 1 — Auth & actors (M1)
-- [ ] JWT issue/verify, roles: customer, restaurant, rider, admin
-- [ ] Role and ownership guards (a rider can only ping as themself, etc.)
-- [ ] `POST /api/eval/actors` (enabled only by env flag), returns ids, tokens and capacity exactly as specified
-- [ ] Pydantic validation on every route
+- [x] Tables: users, restaurants, riders, refresh_tokens (migration `16f9b44928a2`)
+- [x] Register (per-role fields), login, refresh (rotation, race-safe), logout, `/me`
+- [x] JWT access tokens + hashed refresh tokens; Argon2 password hashing
+- [x] Roles: customer, restaurant, rider, admin; `CurrentUser` and `require_roles(...)` guards
+- [x] Admin seeded at startup from `.env`
+- [x] `POST /api/eval/actors` (enabled only by env flag), returns ids, tokens and capacity exactly as specified, built through the auth service
+- [x] Pydantic validation on every route; errors documented in `/docs`
+- [x] Tests: U1.1 to U1.9, I1.1 to I1.14 (43 passing in total)
+- [ ] Ownership guards (e.g. a rider can only ping as themself): added with each module that needs them
 
 ### Phase 2 — Orders (M2)
 - [ ] `POST /api/orders` with `Idempotency-Key` (required), computes `total`

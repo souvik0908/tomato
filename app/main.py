@@ -2,24 +2,41 @@
 Tomato API entry point.
 
 Creates the FastAPI app, registers the error handlers and routers.
-Run locally with:  uv run uvicorn app.main:app --reload
+Run locally with:  uv run uvicorn app.main:app --reload --port 8010
 OpenAPI docs are served at /docs.
 """
+
+from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 from sqlalchemy import text
 
-from app.db import engine
+from app.auth.router import router as auth_router
+from app.auth.service import ensure_admin_exists
+from app.db import SessionLocal, engine
 from app.errors import error_response, register_error_handlers
+from app.eval.router import router as eval_router
 from app.redis_client import redis
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    # Runs once when the server starts.
+    async with SessionLocal() as session:
+        await ensure_admin_exists(session)
+    yield
+
 
 app = FastAPI(
     title="Tomato API",
     description="Food delivery backend: orders, dispatch, rider tracking, payments, AI support.",
     version="0.1.0",
+    lifespan=lifespan,
 )
 
 register_error_handlers(app)
+app.include_router(auth_router)
+app.include_router(eval_router)
 
 
 @app.get(

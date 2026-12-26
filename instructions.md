@@ -7,6 +7,16 @@ These rules apply to every step of building Tomato. Re-read them before starting
 - No extra layers, abstractions, or patterns "for the future". Add them only when a real need appears.
 - Prefer plain functions and clear names over clever code.
 
+## 1a. Write scalable code
+Simple does not mean throwaway. Write code that keeps working as traffic, data and the team grow (the target is 50,000 orders/day in one city):
+- **Build features properly and reuse them everywhere.** For example, real register/login endpoints, and other flows (like the eval hook) call the same service functions instead of taking shortcuts.
+- **Keep layers separate:** routes (HTTP only) → services (business logic) → database/Redis. Business logic never lives inside a route handler, so it can be reused by routes, workers, scripts and tests.
+- **Stateless API:** no in-memory state between requests. Everything shared lives in Postgres or Redis, so we can run many API and worker instances side by side.
+- **Slow or heavy work goes to the queue**, never inside the HTTP request.
+- **Database ready for volume:** indexes on columns we filter by, pagination on lists, and atomic conditional updates instead of read-then-write.
+- **Everything configurable through `.env`:** no hardcoded limits, secrets or URLs.
+- Scalable is **not** an excuse to over-engineer (section 1). No microservices, generic frameworks or abstractions without a current need.
+
 ## 2. Human-readable code
 - The codebase must be easy for a person to read top to bottom.
 - Add human-readable comments that explain **what** a block does and **why** it is done that way, especially for:

@@ -47,9 +47,13 @@ def switch_to_test_databases() -> None:
 # Must run before anything imports app.config.
 switch_to_test_databases()
 
+from sqlalchemy import text  # noqa: E402
+
 from app.config import settings  # noqa: E402
+from app.db import Base, engine  # noqa: E402
 from app.main import app  # noqa: E402
 from app.redis_client import redis  # noqa: E402
+from tests.helpers import unique_email  # noqa: E402
 
 
 async def create_test_database_if_missing() -> None:
@@ -77,8 +81,12 @@ def prepare_test_databases():
 
 
 @pytest.fixture(scope="session", autouse=True)
-async def clean_test_redis(prepare_test_databases):
-    """Start every test run with an empty test Redis database."""
+async def clean_test_data(prepare_test_databases):
+    """Start every test run with empty test tables and an empty test Redis database."""
+    table_names = ", ".join(table.name for table in Base.metadata.sorted_tables)
+    if table_names:
+        async with engine.begin() as conn:
+            await conn.execute(text(f"TRUNCATE {table_names} CASCADE"))
     await redis.flushdb()
     yield
 
@@ -89,3 +97,30 @@ async def client():
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as c:
         yield c
+
+
+REGISTER_EXTRAS = {
+    "customer": {"phone": "+919876543210"},
+    "restaurant": {"address": "1 Park Street", "lat": 22.5526, "lng": 88.3520},
+    "rider": {"capacity": 2},
+}
+
+
+@pytest.fixture
+def register(client):
+    """Registers a user through the API and returns the response JSON."""
+
+    async def _register(role: str = "customer", **overrides) -> dict:
+        body = {
+            "role": role,
+            "email": unique_email(role),
+            "password": "password123",
+            "name": f"Test {role}",
+            **REGISTER_EXTRAS[role],
+            **overrides,
+        }
+        response = await client.post("/api/auth/register", json=body)
+        assert response.status_code == 201, response.text
+        return {**response.json(), "password": body["password"]}
+
+    return _register

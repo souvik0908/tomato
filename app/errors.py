@@ -16,13 +16,55 @@ own errors (validation errors, unknown routes, crashes) into the same shape.
 """
 
 import logging
+from collections import defaultdict
 
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
+from pydantic import BaseModel
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 logger = logging.getLogger(__name__)
+
+
+class ErrorBody(BaseModel):
+    code: str
+    message: str
+    details: dict | None = None
+
+
+class ErrorResponse(BaseModel):
+    """The shape of every error response (used for the OpenAPI docs)."""
+
+    error: ErrorBody
+
+
+def error_docs(*errors: tuple[int, str, str]) -> dict:
+    """Builds the `responses=` docs for a route from (status, code, when) tuples.
+
+    Example:
+        @router.post("/login", responses=error_docs(
+            (401, "INVALID_CREDENTIALS", "Email or password is incorrect"),
+        ))
+    """
+    by_status: dict[int, list[str]] = defaultdict(list)
+    for status, code, when in errors:
+        by_status[status].append(f"`{code}`: {when}")
+
+    return {
+        status: {"model": ErrorResponse, "description": "<br>".join(lines)}
+        for status, lines in by_status.items()
+    }
+
+
+# Errors shared by every endpoint that needs a logged-in user.
+AUTH_ERRORS = (
+    (401, "AUTH_REQUIRED", "No access token was sent"),
+    (401, "TOKEN_INVALID", "The access token is malformed or has a bad signature"),
+    (401, "TOKEN_EXPIRED", "The access token has expired (use /api/auth/refresh)"),
+)
+FORBIDDEN_ERROR = (403, "FORBIDDEN", "Your role is not allowed to do this")
+VALIDATION_ERROR = (422, "VALIDATION_ERROR", "The request body, query or path is invalid")
 
 
 class AppError(Exception):

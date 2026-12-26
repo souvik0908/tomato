@@ -17,11 +17,25 @@ class Settings(BaseSettings):
     database_url: str
     redis_url: str
 
+    # Auth: access tokens are short-lived JWTs; refresh tokens are long-lived
+    # random strings stored (hashed) in the database.
     jwt_secret: str
+    jwt_access_minutes: int
+    jwt_refresh_days: int
+
+    # The admin account created at startup if it doesn't exist yet.
+    admin_email: str
+    admin_password: str
+
     webhook_secret: str
 
     # Turns on the POST /api/eval/actors test hook.
     eval_enabled: bool
+    # Lifetime of access tokens handed out by the eval hook (longer than normal,
+    # so automated test runs don't hit expired tokens halfway through).
+    eval_token_minutes: int
+    # Eval actors are placed randomly within this distance of the "near" point.
+    eval_spread_meters: int
 
     @field_validator("database_url")
     @classmethod
