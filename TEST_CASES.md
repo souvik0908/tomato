@@ -215,3 +215,39 @@ Setup for most cases: eval actors near a random spot, every rider placed at an e
 | I5.17 | Real worker end to end | rider near the restaurant | mark READY; run a worker in the background | within a few seconds the rider has an offer | M4 (queue) |
 | I5.18 | Lost expiry job | pending offer past `expires_at`, no job ran | `redispatch_waiting_orders` | the offer is `EXPIRED` and the order is queued for dispatch | M4 (recovery) |
 | I5.19 | Unknown ids in Redis | a position in Redis for an id that isn't a rider, nearest to the restaurant | dispatch | the real rider is offered | M4 |
+
+---
+
+## Phase 6 — Live tracking (M5)
+
+Setup for most cases: eval actors near a random spot; rider 0 online 500 m south of the restaurant, rider 1 far away; a paid order delivered 2 km north of the restaurant. Live streams are read from a real uvicorn server started inside the test process (the in-process test client waits for the whole response, which never ends). Unit tests use `ETA_SPEED_KMH=20`, `ETA_ROAD_FACTOR=1.3`.
+
+### Unit test cases
+
+| ID | Function | Input | Expected | Covers |
+|---|---|---|---|---|
+| U6.1 | `travel_seconds` | 1000 m; 0 m | 234 s (1300 m at 5.56 m/s); 0 | ETA |
+| U6.2 | `eta_seconds` | READY, rider 1 km from the restaurant | time for rider→restaurant + restaurant→customer | ETA before pickup |
+| U6.3 | `eta_seconds` | PICKED_UP | time for rider→customer | ETA after pickup |
+| U6.4 | `eta_seconds` | no rider position; PLACED / ACCEPTED / DELIVERED / CANCELLED | `None` | ETA |
+| U6.5 | `sse` | event + dict with an enum value | `event: ...\ndata: <json>\n\n`; enum sent as its string | SSE format |
+| U6.6 | `is_old_news` | duplicate; lower status; same status without the known rider; newer status; rider assigned; cancelled | old, old, old, new, new, new | Ordering |
+
+### Integration test cases
+
+| ID | Scenario | Setup | Steps | Expected | Covers |
+|---|---|---|---|---|---|
+| I6.1 | Token required | placed order | track with no token; with `?token=nonsense` | `401 AUTH_REQUIRED`; `401 TOKEN_INVALID` | M1 |
+| I6.2 | Token in the URL | placed order | track with `?token=<customer token>` | `200 text/event-stream`, `snapshot` first | M5 (browser EventSource) |
+| I6.3 | Who may track | placed order; another customer | stranger; unassigned rider; restaurant; admin | `404 ORDER_NOT_FOUND`; `404`; snapshot; snapshot | M1, M5 |
+| I6.4 | Snapshot before a rider | placed order | track | `{status: PLACED, rider_id: null, rider_location: null, eta_seconds: null}` | M5 |
+| I6.5 | Snapshot with a rider | rider 0 accepted | track | READY, that rider, their last position, ETA ≈ rider→restaurant→customer (±1 s) | M5 |
+| I6.6 | Finished order | cancelled order | track | one `snapshot` (CANCELLED), then the stream closes | M5 |
+| I6.7 | Status pushed | placed order, stream open | restaurant accepts | `status` event ACCEPTED, ETA null | M5 |
+| I6.8 | Assignment then movement | stream open on a placed order | ACCEPTED, READY, dispatch, rider accepts; rider pings 300 m then 100 m from the restaurant | `status` ACCEPTED, READY, READY+rider (with ETA); two `location` events with exact positions and ETAs, the second ETA smaller | M4, M5 |
+| I6.9 | ETA after pickup | assigned order | rider pings at the restaurant, picks up, pings halfway | `status` PICKED_UP with ETA rider→customer; `location` ETA exact and smaller | M5 |
+| I6.10 | Delivery ends the stream | picked-up order, stream open | rider delivers | `status` DELIVERED (ETA null), then the server closes the stream | M5 |
+| I6.11 | Heartbeat | `TRACK_HEARTBEAT_SECONDS=1`, stream open | wait | a `: heartbeat` comment after about 1 s (not immediately) | M5 (keep-alive) |
+| I6.12 | Only this order's rider | assigned order, stream open | rider 1 pings; rider 0 pings | the next event is rider 0's location | M5 |
+| I6.13 | Old updates skipped | ACCEPTED order, stream open | publish stale PLACED and duplicate ACCEPTED, then restaurant marks READY | the next event is READY | M5 (ordering) |
+| I6.14 | Disconnect cleans up | stream open | close it | the order channel's subscriber count goes from 1 to 0 | Scalability |

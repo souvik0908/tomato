@@ -39,6 +39,7 @@ from app.orders.models import Order
 from app.orders.state_machine import OrderStatus
 from app.queue import enqueue_dispatch, enqueue_offer_expiry
 from app.riders.service import NearbyRider, find_online_riders_near
+from app.tracking.events import publish_order_update
 
 
 class _Attempt(Enum):
@@ -266,6 +267,7 @@ async def accept_offer(session: AsyncSession, rider_id: uuid.UUID, offer_id: uui
         raise AppError(409, "ORDER_UNAVAILABLE", "This order no longer needs a rider")
 
     await session.commit()
+    await publish_order_update(order_id, OrderStatus.READY, rider_id)
     await session.refresh(offer)
     return offer
 

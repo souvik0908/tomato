@@ -4,7 +4,7 @@ Backend for a food delivery service handling about 50,000 orders a day in one ci
 
 The full brief is in [`REQUIREMENTS.md`](REQUIREMENTS.md), and the build plan and checklist are in [`PLAN.md`](PLAN.md).
 
-> **Status:** Phase 0 (setup), Phase 1 (auth, roles, eval hook), Phase 2 (menus, orders, state machine), Phase 3 (payment webhook), Phase 4 (rider locations) and Phase 5 (dispatch) are done. The other features are added module by module; see [Feature status](#feature-status).
+> **Status:** Phase 0 (setup), Phase 1 (auth, roles, eval hook), Phase 2 (menus, orders, state machine), Phase 3 (payment webhook), Phase 4 (rider locations), Phase 5 (dispatch) and Phase 6 (live tracking) are done. The other features are added module by module; see [Feature status](#feature-status).
 
 ---
 
@@ -20,7 +20,7 @@ The full brief is in [`REQUIREMENTS.md`](REQUIREMENTS.md), and the build plan an
 | Payment webhook (signed, idempotent), accept only after payment | M6 | Done |
 | Rider location pings, offline after 60s | M3 | Done |
 | Queue-driven dispatch, 30s offers, race safety | M4 | Done |
-| Live tracking over SSE with ETA | M5 | Not started |
+| Live tracking over SSE with ETA | M5 | Done |
 | AI support + delay classification | M7 | Not started |
 | Dispatch race tests, simulator | G1, G2 | Not started |
 | Batching, surge, rate limiting | Bonus | Not started |
@@ -74,6 +74,9 @@ Every setting is required. The app refuses to start and names any missing variab
 | `OFFER_TIMEOUT_SECONDS` | How long a rider has to accept an offer | `30` |
 | `DISPATCH_RETRY_SECONDS` | How often orders still waiting for a rider are retried. Must divide 60 (e.g. 5, 10, 15, 20, 30). | `10` |
 | `RUN_WORKER_IN_API` | `true`: the dispatch worker runs inside the API process (one process to run, e.g. Render's free tier). `false`: run it separately (step 5b). | `true` locally, `false` when a separate worker runs |
+| `ETA_SPEED_KMH` | Average rider speed used for the ETA | `20` |
+| `ETA_ROAD_FACTOR` | Straight-line distance is multiplied by this, since roads aren't straight (at least 1) | `1.3` |
+| `TRACK_HEARTBEAT_SECONDS` | An idle tracking stream sends a heartbeat this often, so proxies keep it open | `15` |
 | `EVAL_ENABLED` | Turns on the `POST /api/eval/actors` test hook | `true` for local testing, `false` in real production |
 | `EVAL_TOKEN_MINUTES` | Lifetime of access tokens handed out by the eval hook | `1440` (24 hours) |
 | `EVAL_SPREAD_METERS` | Eval restaurants are placed randomly within this distance of `near` | `2000` |
@@ -339,6 +342,44 @@ Both return the offer with its new `status` (`ACCEPTED` or `REJECTED`). Only the
 - **Nobody free:** retried every `DISPATCH_RETRY_SECONDS` (10) until a rider accepts or the order is cancelled.
 - **Cancelling** an order withdraws its open offer (`CANCELLED`). **Delivering or cancelling** frees a slot in the rider's capacity.
 
+### Live tracking (SSE)
+`GET /api/orders/{id}/track` is a [Server-Sent Events](https://developer.mozilla.org/en-US/docs/Web/API/Server-sent_events) stream. The connection stays open and the server pushes events as things happen. Anyone who can view the order may track it (its customer, restaurant, assigned rider, admin); others get `404`.
+
+```bash
+# -N: print events as they arrive
+curl -N http://localhost:8010/api/orders/<order_id>/track -H "Authorization: Bearer <customer_token>"
+```
+In a browser, `EventSource` can't send headers, so pass the token in the URL:
+```js
+const stream = new EventSource(`/api/orders/${orderId}/track?token=${accessToken}`);
+stream.addEventListener("snapshot", (e) => render(JSON.parse(e.data)));
+stream.addEventListener("status", (e) => render(JSON.parse(e.data)));
+stream.addEventListener("location", (e) => moveRider(JSON.parse(e.data)));
+```
+What arrives:
+```
+event: snapshot
+data: {"order_id": "...", "status": "READY", "rider_id": "...", "rider_location": {"lat": 12.9806, "lng": 77.5936, "at": "2026-12-26T19:16:02+00:00"}, "eta_seconds": 598}
+
+event: location
+data: {"order_id": "...", "rider_id": "...", "lat": 12.9673, "lng": 77.5783, "at": "2026-12-26T19:16:07+00:00", "eta_seconds": 260}
+
+: heartbeat
+
+event: status
+data: {"order_id": "...", "status": "DELIVERED", "rider_id": "...", "eta_seconds": null}
+```
+| Event | When | Data |
+|---|---|---|
+| `snapshot` | first, on connect | `order_id`, `status`, `rider_id`, `rider_location` (`{lat, lng, at}` or null), `eta_seconds` |
+| `status` | status changed, or a rider was assigned | `order_id`, `status`, `rider_id`, `eta_seconds` |
+| `location` | the assigned rider pinged (about every 5 s) | `order_id`, `rider_id`, `lat`, `lng`, `at`, `eta_seconds` |
+| `: heartbeat` (comment) | nothing else sent for `TRACK_HEARTBEAT_SECONDS` | — |
+
+- **ETA** (`eta_seconds`, until the food arrives): straight-line distance × `ETA_ROAD_FACTOR` (1.3) at `ETA_SPEED_KMH` (20). Before pickup it covers rider → restaurant → customer; after pickup, rider → customer. It's `null` before a rider is assigned, while the rider's position is unknown, and once the order is finished.
+- **End:** after `DELIVERED` or `CANCELLED`, the final `status` event is sent and the server closes the stream. Tracking a finished order returns one snapshot and closes.
+- **Reconnecting** (e.g. after a network drop; `EventSource` does it automatically) starts again with a fresh snapshot, so nothing needs replaying.
+
 ### Error format
 Every error, from any endpoint, has the same shape:
 ```json
@@ -399,6 +440,7 @@ Every error, from any endpoint, has the same shape:
 | POST | `/api/orders` | Customer | Place an order (`Idempotency-Key` header required) |
 | GET | `/api/orders/{order_id}` | Order's customer/restaurant/rider, admin | View an order |
 | POST | `/api/orders/{order_id}/status` | Depends on the change (see table above) | Move an order to a new status |
+| GET | `/api/orders/{order_id}/track` | Order's customer/restaurant/rider, admin (header or `?token=`) | Live tracking stream (SSE) |
 | POST | `/api/payments/webhook` | Signed (`X-Signature`) | Payment provider events |
 | POST | `/api/riders/{rider_id}/location` | That rider | Send current location (every 5 s) |
 | GET | `/api/riders/{rider_id}/offers` | That rider, admin | Open offers |
@@ -462,6 +504,11 @@ app/
     schemas.py       Offer response shapes
     service.py       Find a rider, make/accept/reject/expire offers (race-safe)
     router.py        /api/riders/{id}/offers endpoints
+  tracking/
+    events.py        Publishes order status/rider changes to Redis (order:<id>:events)
+    eta.py           ETA estimate (pure logic)
+    service.py       The live event stream for one viewer
+    router.py        GET /api/orders/{id}/track (SSE)
 migrations/        Alembic database migrations
 tests/             Unit and integration tests (cases listed in TEST_CASES.md)
 ```
@@ -487,7 +534,7 @@ tests/             Unit and integration tests (cases listed in TEST_CASES.md)
 Pings arrive every 5 seconds per rider and only the latest position matters, so they live in **Redis only** (nothing is written to Postgres):
 - `riders:geo`: a Redis GEO set, rider id → latest position. It answers "which riders are within X meters of this point, nearest first" in one command (`GEOSEARCH`).
 - `riders:last_seen`: a sorted set, rider id → time of the last ping.
-- Each ping is also published on the Redis channel `rider:<id>:location`; live tracking (Phase 6) will listen there, so no database lookup happens per ping.
+- Each ping is also published on the Redis channel `rider:<id>:location`; live tracking streams listen there, so no database lookup happens per ping.
 
 One ping is one round trip to Redis: the three commands above run together as a transaction.
 
@@ -510,6 +557,18 @@ restaurant marks READY ──► job dispatch:<order> ──► worker: nearest 
 5. **Releasing:** `DELIVERED` or `CANCELLED` lowers the rider's `active_load` by one; `CANCELLED` also withdraws the open offer.
 6. **Locks are always taken in the same order** (order, then rider, then offer), so two transactions can't deadlock each other.
 
+### How live tracking works
+Nothing polls the database. Changes are pushed through Redis Pub/Sub, so they reach viewers on any API instance instantly:
+- Every status change, and a rider accepting, publishes `{status, rider_id}` on `order:<id>:events` (after the database commit).
+- Every rider ping is already published on `rider:<id>:location` (see rider locations).
+
+For each viewer, the stream:
+1. **Subscribes to the order's channel first, then reads the order once** from Postgres (a short session that is closed right away). A change made in between still arrives as a message, so nothing is missed. The open stream holds no database connection.
+2. If a rider is assigned, subscribes to their location channel and reads their last position from Redis, then sends the `snapshot`.
+3. Forwards order messages as `status` events. If a rider was just assigned, it switches to that rider's channel. Messages it already knows, or older ones (statuses only move forward), are skipped.
+4. Forwards the rider's pings as `location` events, each with a freshly computed ETA (pure math, no I/O).
+5. Sends a heartbeat comment when idle, and stops after `DELIVERED`/`CANCELLED` or when the viewer disconnects (the Redis subscription is then closed).
+
 ### Data model
 - `users`: every account (email unique and stored lowercase, Argon2 password hash, role, name, phone).
 - `restaurants` / `riders`: extra details for those roles. They share the user's id, so a restaurant's id **is** its user id.
@@ -521,7 +580,7 @@ restaurant marks READY ──► job dispatch:<order> ──► worker: nearest 
 - `payment_events`: every processed webhook event, keyed by the provider's event id (type, order, amount, result, when).
 - `riders.active_load`: orders the rider currently carries (accepted, not yet delivered or cancelled). Always between 0 and `capacity` (database check constraint).
 - `offers`: every offer made (order, rider, status `PENDING`/`ACCEPTED`/`REJECTED`/`EXPIRED`/`CANCELLED`, round, distance, created, expires, answered). At most one `PENDING` offer per order (partial unique index); indexed by order and by rider + status.
-- Redis: `riders:geo` (positions) and `riders:last_seen` (last ping times); see [How rider locations work](#how-rider-locations-work). The arq queue also keeps its jobs in Redis.
+- Redis: `riders:geo` (positions) and `riders:last_seen` (last ping times); see [How rider locations work](#how-rider-locations-work). The arq queue also keeps its jobs in Redis. Pub/Sub channels `rider:<id>:location` and `order:<id>:events` carry live updates (nothing stored).
 
 ---
 
@@ -536,7 +595,7 @@ Test cases are documented in [`TEST_CASES.md`](TEST_CASES.md) with IDs (e.g. `U1
 Current known limitations (updated as modules are built):
 
 **Not built yet**
-- Tracking and AI support (see [Feature status](#feature-status)).
+- AI support (see [Feature status](#feature-status)).
 
 **Orders and menus**
 - **Free-form items use the client's price.** Items sent with `name` + `unit_price` (allowed for compatibility with the graders' tests) are not checked against any menu. Real clients should order by `menu_item_id`.
@@ -564,6 +623,15 @@ Current known limitations (updated as modules are built):
 - **The offers table is never cleaned up.** Every offer is kept.
 - **The in-process worker** (`RUN_WORKER_IN_API=true`) shares the API's CPU. Under heavy load, run it separately.
 - **Retry timing must divide 60.** The scheduler runs on clock seconds, so `DISPATCH_RETRY_SECONDS` must be e.g. 5, 10, 15, 20 or 30.
+
+**Live tracking**
+- **The ETA is a rough estimate.** Straight-line distance × a fixed road factor at a fixed speed: no roads, traffic, or time waiting at the restaurant. It jumps if the rider takes a detour.
+- **No ETA before a rider is assigned.** Customers see `null` while the food is being prepared.
+- **A token in the URL (`?token=`) can end up in server and proxy logs.** Prefer the header where possible; tokens are short-lived (15 min).
+- **The stream doesn't re-check access or token expiry after it opens.** A viewer stays connected until the order finishes or they disconnect.
+- **One Redis connection per open stream.** Fine for thousands of viewers; for far more, one shared subscriber per API instance would be needed.
+- **Updates sent while a viewer is disconnected aren't replayed;** the next connection starts with a fresh snapshot instead.
+- **If Redis is down when a status changes,** the change is saved but live viewers miss that event (they see it on reconnect).
 
 **Rider locations**
 - **No location history.** Only the latest position is kept, so past routes can't be replayed or audited.

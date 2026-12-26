@@ -51,6 +51,14 @@ class Settings(BaseSettings):
     # worker services, e.g. Render's free tier) instead of as its own process.
     run_worker_in_api: bool
 
+    # Live tracking ETA: straight-line distance, stretched by the road factor
+    # (roads aren't straight), at this average speed.
+    eta_speed_kmh: float = Field(gt=0)
+    eta_road_factor: float = Field(ge=1)
+    # An idle tracking stream sends a heartbeat this often, so proxies don't
+    # close it and clients can tell the connection is alive.
+    track_heartbeat_seconds: int = Field(gt=0)
+
     # Turns on the POST /api/eval/actors test hook.
     eval_enabled: bool
     # Lifetime of access tokens handed out by the eval hook (longer than normal,

@@ -50,6 +50,13 @@
   - Riders who already had this order in the current round are skipped. When everyone in range has been tried, a new round starts that includes them again.
   - Nobody free: retried every `DISPATCH_RETRY_SECONDS` (10) until found or cancelled. This is one scheduled job that re-dispatches every READY order with no rider and no pending offer; it also recovers from lost jobs and worker restarts, and expires overdue offers.
   - Only the rider acts on their offers; admin can also list them.
+- **Live tracking (chosen by user):**
+  - `GET /api/orders/:id/track` (SSE). Auth with the `Authorization` header, or `?token=` for browsers (`EventSource` can't send headers).
+  - Anyone who can view the order may subscribe: its customer, restaurant, assigned rider, admin. Others get `404`.
+  - ETA: straight-line distance x `ETA_ROAD_FACTOR` (1.3) / `ETA_SPEED_KMH` (20), both in `.env`. Before pickup it covers rider to restaurant plus restaurant to customer; after pickup, rider to customer. `null` until a rider is assigned (or while their position is unknown).
+  - Events: `snapshot` on connect, then `status` and `location` (each with the ETA), and a heartbeat comment every `TRACK_HEARTBEAT_SECONDS` (15) when nothing else is sent.
+  - On `DELIVERED`/`CANCELLED` the final `status` event is sent and the stream closes. Connecting to a finished order gives one snapshot and closes.
+  - Push, not polling: status changes and rider assignment are published on the Redis channel `order:<id>:events`; locations come from the existing `rider:<id>:location` channel.
 - Validation errors return `422` (FastAPI default) with code `VALIDATION_ERROR`.
 
 ## Proposed stack
@@ -144,7 +151,7 @@ tests/              # unit + integration (dispatch races)
 - [x] `POST /api/orders` with `Idempotency-Key` (required), computes `total`
 - [x] State machine module with legal transitions, role permissions and cancellation rules (unit tested)
 - [x] `POST /api/orders/:id/status` using an atomic conditional update and writing an `order_events` row
-- [x] `GET /api/orders/:id` returning `id`, `status`, `total` and rider, with ownership checks (ETA is added in Phase 6)
+- [x] `GET /api/orders/:id` returning `id`, `status`, `total` and rider, with ownership checks (the ETA is in the tracking stream, not in this response)
 - [x] Tests U2.1–U2.7, I2.1–I2.17; README and OpenAPI docs updated
 
 ### Phase 3 — Payments (M6)
@@ -169,9 +176,9 @@ tests/              # unit + integration (dispatch races)
 - [x] Load decrement on deliver/cancel
 
 ### Phase 6 — Live tracking (M5)
-- [ ] `GET /api/orders/:id/track` SSE (auth via header or `?token=`)
-- [ ] Snapshot, then status, location and ETA events; heartbeats
-- [ ] ETA service
+- [x] `GET /api/orders/:id/track` SSE (auth via header or `?token=`)
+- [x] Snapshot, then status, location and ETA events; heartbeats
+- [x] ETA service
 
 ### Phase 7 — AI support (M7)
 - [ ] `POST /api/support/ask` with tool-calling loop

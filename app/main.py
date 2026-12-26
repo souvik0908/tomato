@@ -25,6 +25,7 @@ from app.payments.router import router as payments_router
 from app.queue import close_queue
 from app.redis_client import redis
 from app.riders.router import router as riders_router
+from app.tracking.router import router as tracking_router
 from app.worker import build_worker, stop_worker
 
 
@@ -58,6 +59,7 @@ app = FastAPI(
 register_error_handlers(app)
 app.include_router(auth_router)
 app.include_router(orders_router)
+app.include_router(tracking_router)
 app.include_router(menu_router)
 app.include_router(riders_router)
 app.include_router(dispatch_router)

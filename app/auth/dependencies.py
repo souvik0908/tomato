@@ -11,7 +11,7 @@ keeps every authenticated request fast.
 
 from typing import Annotated
 
-from fastapi import Depends
+from fastapi import Depends, Query
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
 from app.auth.models import Role
@@ -32,6 +32,28 @@ async def get_current_user(
 
 
 CurrentUser = Annotated[TokenUser, Depends(get_current_user)]
+
+
+async def get_stream_user(
+    credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(_bearer)],
+    token: Annotated[
+        str | None,
+        Query(description="Access token, for clients that can't send headers (EventSource)"),
+    ] = None,
+) -> TokenUser:
+    """Like CurrentUser, but also accepts the token as ?token=. Only for streaming
+    endpoints: a browser's EventSource can't set the Authorization header.
+    The header wins if both are sent."""
+    if credentials is not None:
+        return decode_access_token(credentials.credentials)
+    if token:
+        return decode_access_token(token)
+    raise AppError(
+        401, "AUTH_REQUIRED", "Send 'Authorization: Bearer <token>' or '?token=<token>'"
+    )
+
+
+StreamUser = Annotated[TokenUser, Depends(get_stream_user)]
 
 
 def require_roles(*roles: Role):

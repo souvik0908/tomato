@@ -70,6 +70,20 @@ async def record_ping(
     return position
 
 
+async def get_rider_position(rider_id: uuid.UUID) -> RiderPosition | None:
+    """The rider's last known position, or None if there is none (never pinged,
+    or removed after going offline)."""
+    member = str(rider_id)
+    async with redis.pipeline(transaction=False) as pipe:
+        pipe.geopos(GEO_KEY, member)
+        pipe.zscore(LAST_SEEN_KEY, member)
+        (coords,), seen = await pipe.execute()
+    if coords is None or seen is None:
+        return None
+    lng, lat = coords
+    return RiderPosition(rider_id, lat, lng, datetime.fromtimestamp(seen, UTC))
+
+
 async def find_online_riders_near(
     lat: float, lng: float, radius_meters: float, now: float | None = None
 ) -> list[NearbyRider]:

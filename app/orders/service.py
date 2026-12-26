@@ -11,6 +11,7 @@ Race safety:
 
 Dispatch hooks: READY queues a dispatch job; DELIVERED/CANCELLED free the
 rider's slot; CANCELLED withdraws any pending offer.
+Tracking hook: every status change is published to live tracking streams.
 """
 
 import hashlib
@@ -34,6 +35,7 @@ from app.orders.models import Order, OrderEvent, OrderItem, PaymentStatus
 from app.orders.schemas import MenuItemLine, OrderCreate
 from app.orders.state_machine import OrderStatus, check_transition
 from app.queue import enqueue_dispatch
+from app.tracking.events import publish_order_update
 
 # ---------- Loading and visibility ----------
 
@@ -251,7 +253,10 @@ async def change_status(
     )
     await session.commit()
 
-    # 5. Food is ready: the worker finds a rider (never inside this request).
+    # 5. Tell live tracking streams.
+    await publish_order_update(order_id, target, updated.rider_id)
+
+    # 6. Food is ready: the worker finds a rider (never inside this request).
     if target == OrderStatus.READY:
         await enqueue_dispatch(order_id)
     return await _load_order(session, order_id, fresh=True)
