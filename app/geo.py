@@ -22,6 +22,10 @@ def distance_meters(lat1: float, lng1: float, lat2: float, lng2: float) -> float
 
 def random_point_near(lat: float, lng: float, max_meters: float) -> tuple[float, float]:
     """A random point at most `max_meters` from (lat, lng), spread evenly over the circle."""
+    # At the poles a degree of longitude has zero width, so the math below breaks.
+    if abs(lat) >= 90:
+        raise ValueError("random_point_near does not work at the poles (|lat| must be < 90)")
+
     # sqrt() makes points spread evenly over the area instead of bunching at the center.
     distance = max_meters * math.sqrt(random.random())
     angle = random.uniform(0, 2 * math.pi)

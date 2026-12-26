@@ -3,6 +3,7 @@
 import asyncio
 import uuid
 
+import pytest
 from sqlalchemy import func, select
 
 from app.auth.models import User
@@ -68,6 +69,22 @@ async def test_login(client, register):  # I1.3
         assert response.status_code == 401
         assert response.json()["error"]["code"] == "INVALID_CREDENTIALS"
     assert wrong_password.json() == unknown_email.json()
+
+
+async def test_login_unknown_email_still_checks_a_password(client, monkeypatch):  # I1.15
+    # An unknown email must cost a full password check, like a wrong password,
+    # so response time doesn't reveal which emails exist.
+    calls = []
+
+    async def spy(password):
+        calls.append(password)
+
+    monkeypatch.setattr("app.auth.service.waste_password_check", spy)
+    response = await client.post(
+        "/api/auth/login", json={"email": unique_email(), "password": "guess123"}
+    )
+    assert response.status_code == 401
+    assert calls == ["guess123"]
 
 
 async def test_me(client, register):  # I1.4
@@ -141,3 +158,12 @@ async def test_admin_seed(client):  # I1.9
     )
     assert response.status_code == 200
     assert response.json()["user"]["role"] == "admin"
+
+
+async def test_admin_seed_fails_if_email_belongs_to_non_admin(register, monkeypatch):  # I1.16
+    customer = await register("customer")
+    monkeypatch.setattr(settings, "admin_email", customer["user"]["email"])
+
+    async with SessionLocal() as session:
+        with pytest.raises(RuntimeError, match="already belongs to a 'customer' account"):
+            await ensure_admin_exists(session)

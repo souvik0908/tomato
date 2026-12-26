@@ -7,7 +7,7 @@ There are no hardcoded values here: if a setting is missing, the app
 refuses to start and names the missing variable.
 """
 
-from pydantic import field_validator
+from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -19,7 +19,9 @@ class Settings(BaseSettings):
 
     # Auth: access tokens are short-lived JWTs; refresh tokens are long-lived
     # random strings stored (hashed) in the database.
-    jwt_secret: str
+    # At least 32 characters: a short secret can be brute-forced, and anyone
+    # who knows it can forge tokens for any user, including admins.
+    jwt_secret: str = Field(min_length=32)
     jwt_access_minutes: int
     jwt_refresh_days: int
 
@@ -36,6 +38,8 @@ class Settings(BaseSettings):
     eval_token_minutes: int
     # Eval actors are placed randomly within this distance of the "near" point.
     eval_spread_meters: int
+    # Most actors of each type (riders, restaurants, customers) one eval request may create.
+    eval_max_actors_per_type: int
 
     @field_validator("database_url")
     @classmethod

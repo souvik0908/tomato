@@ -1,7 +1,9 @@
 """
-Integration tests proving tests run on the separate test databases
-(TEST_CASES.md I0.3, I0.4).
+Integration tests for the test setup: tests run on the separate test databases,
+and app logging still works after migrations (TEST_CASES.md I0.3 to I0.5).
 """
+
+import logging
 
 from dotenv import dotenv_values
 from sqlalchemy import text
@@ -16,6 +18,12 @@ async def test_app_uses_test_postgres_database():  # I0.3
     async with engine.connect() as conn:
         current = await conn.scalar(text("SELECT current_database()"))
     assert current == expected
+
+
+def test_app_loggers_stay_enabled_after_migrations():  # I0.5
+    # The test setup runs Alembic migrations, which configure logging.
+    # That must not switch off the app's own loggers.
+    assert logging.getLogger("app.errors").disabled is False
 
 
 async def test_app_uses_test_redis_database():  # I0.4

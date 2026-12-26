@@ -44,6 +44,16 @@ async def verify_password(password_hash: str, password: str) -> bool:
     return await asyncio.to_thread(check)
 
 
+# A hash of a password nobody uses. Checked against when a login email doesn't
+# exist, so "unknown email" takes as long as "wrong password". Otherwise the
+# response time would reveal which emails have accounts.
+_DUMMY_PASSWORD_HASH = _password_hasher.hash("not-a-real-password")
+
+
+async def waste_password_check(password: str) -> None:
+    await verify_password(_DUMMY_PASSWORD_HASH, password)
+
+
 # ---------- Access tokens (JWT) ----------
 
 @dataclass(frozen=True)
@@ -79,7 +89,12 @@ def decode_access_token(token: str) -> TokenUser:
     except jwt.InvalidTokenError as exc:
         raise AppError(401, "TOKEN_INVALID", "Access token is invalid") from exc
 
-    return TokenUser(id=uuid.UUID(claims["sub"]), role=claims["role"])
+    try:
+        user_id = uuid.UUID(claims["sub"])
+    except ValueError as exc:
+        raise AppError(401, "TOKEN_INVALID", "Access token is invalid") from exc
+
+    return TokenUser(id=user_id, role=claims["role"])
 
 
 # ---------- Refresh tokens ----------

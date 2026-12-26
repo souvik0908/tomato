@@ -60,15 +60,16 @@ Every setting is required. The app refuses to start and names any missing variab
 |---|---|---|
 | `DATABASE_URL` | Postgres connection URL. `postgres://` URLs (as given by Render) are converted automatically. | `postgresql+asyncpg://tomato:tomato@localhost:5432/tomato` |
 | `REDIS_URL` | Redis connection URL | `redis://localhost:6379/0` |
-| `JWT_SECRET` | Secret used to sign access tokens. Use a long random string. | generate with `python -c "import secrets; print(secrets.token_hex(32))"` |
+| `JWT_SECRET` | Secret used to sign access tokens. **At least 32 characters**, or the app refuses to start. | generate with `python -c "import secrets; print(secrets.token_hex(32))"` |
 | `JWT_ACCESS_MINUTES` | Access token lifetime in minutes | `15` |
 | `JWT_REFRESH_DAYS` | Refresh token lifetime in days | `30` |
-| `ADMIN_EMAIL` | Email of the admin account created at startup if missing | any email |
+| `ADMIN_EMAIL` | Email of the admin account created at startup if missing. If it already belongs to a non-admin account, the app refuses to start. | any unused email |
 | `ADMIN_PASSWORD` | Password of that admin account | a strong password |
 | `WEBHOOK_SECRET` | Secret for verifying payment webhook signatures | `whsec_aiopen_r2_test` (required value for the graders' tests) |
 | `EVAL_ENABLED` | Turns on the `POST /api/eval/actors` test hook | `true` for local testing, `false` in real production |
 | `EVAL_TOKEN_MINUTES` | Lifetime of access tokens handed out by the eval hook | `1440` (24 hours) |
 | `EVAL_SPREAD_METERS` | Eval restaurants are placed randomly within this distance of `near` | `2000` |
+| `EVAL_MAX_ACTORS_PER_TYPE` | Most riders, restaurants and customers one eval request may create (each) | `200` |
 | `TEST_DATABASE_URL` | Postgres database used **only by tests**. Must differ from `DATABASE_URL`. | `postgresql+asyncpg://tomato:tomato@localhost:5432/tomato_test` |
 | `TEST_REDIS_URL` | Redis database used **only by tests**. Must differ from `REDIS_URL`. | `redis://localhost:6379/1` |
 
@@ -179,6 +180,7 @@ Response (`200`):
 - Actors are real accounts, created through the same code as `/api/auth/register`.
 - `token` is an access token valid for `EVAL_TOKEN_MINUTES` (24 hours by default), so long test runs don't hit expiry.
 - Restaurants are placed randomly within `EVAL_SPREAD_METERS` (2 km by default) of `near`.
+- At most `EVAL_MAX_ACTORS_PER_TYPE` (200 by default) of each type per request.
 
 ### Error format
 Every error, from any endpoint, has the same shape:
@@ -250,7 +252,7 @@ tests/             Unit and integration tests (cases listed in TEST_CASES.md)
 ```
 
 ### How authentication works
-1. **Register/login**: the auth service hashes or checks the password (Argon2, run in a background thread so it doesn't block other requests). It then creates an access token (JWT with user id + role) and a refresh token (random string; only its SHA-256 hash is stored).
+1. **Register/login**: the auth service hashes or checks the password (Argon2, run in a background thread so it doesn't block other requests). It then creates an access token (JWT with user id + role) and a refresh token (random string; only its SHA-256 hash is stored). A login with an unknown email still runs a full password check against a dummy hash, so response time doesn't reveal which emails have accounts.
 2. **Every protected request**: `CurrentUser` reads the user id and role from the access token alone, with no database query, so auth stays fast under load. `require_roles(...)` then checks the role.
 3. **Refresh**: one conditional `UPDATE ... WHERE not revoked AND not expired` marks the old refresh token used and returns its owner. If the same token is sent twice at the same moment, only one request wins.
 
@@ -276,6 +278,7 @@ Current known limitations (updated as modules are built):
 - **Deployment is not set up yet.** It will target Render; on the free tier there are no background workers and web services sleep after about 15 minutes idle (details in `PLAN.md`).
 
 **Auth**
+- **Password hashing uses a lot of memory.** Argon2 runs with its library defaults: 64 MB of RAM per hash, up to one per worker thread at once. A burst of simultaneous logins or registrations can use several hundred MB, which can crash a small (512 MB) server. Lowering the Argon2 settings (e.g. OWASP's 19 MB profile) and limiting concurrent hashes would fix this.
 - **Access tokens can't be revoked early.** Logout revokes the refresh token, but the current access token keeps working until it expires (at most `JWT_ACCESS_MINUTES`). The same applies to a deleted account. This is the trade-off for checking tokens without a database query.
 - **No refresh token reuse detection.** If a stolen refresh token is used, we don't revoke the rest of that user's tokens.
 - **No email verification, password reset, profile update or account deletion** endpoints.
@@ -286,7 +289,7 @@ Current known limitations (updated as modules are built):
 **Eval hook**
 - Eval actors get a random password that is never shown, so they can't log in by password; they use the returned tokens (and refresh tokens).
 - Eval riders don't have a location yet; rider locations come with the rider location module.
-- At most 1,000 actors of each type per request.
+- At most `EVAL_MAX_ACTORS_PER_TYPE` actors of each type per request (200 by default).
 
 **Local setup**
 - **The test databases live on the same Docker Postgres and Redis servers** as the development ones. The data is fully separate (`tomato_test` database, Redis db `1`), but the servers are shared. Production (Render) uses its own servers, so it is never touched by tests.

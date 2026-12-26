@@ -18,6 +18,13 @@ def test_missing_settings_are_reported_by_name(monkeypatch):  # U0.9
     assert missing == set(Settings.model_fields)
 
 
+def test_short_jwt_secret_is_rejected(monkeypatch):  # U0.10
+    monkeypatch.setenv("JWT_SECRET", "change-me")
+    with pytest.raises(ValidationError) as error:
+        Settings()
+    assert [err["loc"][0] for err in error.value.errors()] == ["jwt_secret"]
+
+
 @pytest.mark.parametrize(
     ("given", "expected"),
     [

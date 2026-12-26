@@ -25,7 +25,9 @@ from app.db import Base
 
 config = context.config
 if config.config_file_name is not None:
-    fileConfig(config.config_file_name)
+    # disable_existing_loggers=False: when migrations run inside the app's process
+    # (e.g. the test setup), keep the app's own loggers working.
+    fileConfig(config.config_file_name, disable_existing_loggers=False)
 
 # Autogenerate compares the database against these table definitions.
 target_metadata = Base.metadata

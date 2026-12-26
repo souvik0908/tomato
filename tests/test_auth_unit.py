@@ -58,8 +58,14 @@ def test_expired_access_token_is_rejected():  # U1.3
             algorithm=JWT_ALGORITHM,
         ),
         "not-a-token",
+        jwt.encode(
+            {"sub": "not-a-uuid", "role": "admin",
+             "exp": datetime.now(UTC) + timedelta(minutes=5)},
+            settings.jwt_secret,
+            algorithm=JWT_ALGORITHM,
+        ),
     ],
-    ids=["wrong-secret", "garbage"],
+    ids=["wrong-secret", "garbage", "sub-not-a-uuid"],
 )
 def test_invalid_access_token_is_rejected(token):  # U1.4
     with pytest.raises(AppError) as error:
@@ -77,6 +83,12 @@ def test_random_points_stay_within_radius():  # U1.6
     for _ in range(500):
         lat, lng = random_point_near(22.57, 88.36, 2000)
         assert distance_meters(22.57, 88.36, lat, lng) <= 2000 + 1  # 1 m rounding slack
+
+
+@pytest.mark.parametrize("pole", [90, -90])
+def test_random_point_near_rejects_poles(pole):  # U1.10
+    with pytest.raises(ValueError):
+        random_point_near(pole, 0, 2000)
 
 
 def test_distance_meters():  # U1.7

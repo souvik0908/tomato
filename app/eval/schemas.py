@@ -9,20 +9,22 @@ import uuid
 
 from pydantic import BaseModel, Field
 
-from app.auth.schemas import Latitude, Longitude
+from app.auth.schemas import Longitude
+from app.config import settings
 
-MAX_ACTORS_PER_TYPE = 1000
+MAX_ACTORS = settings.eval_max_actors_per_type
 
 
 class NearPoint(BaseModel):
-    lat: Latitude
+    # Strictly between the poles: points can't be spread around a pole.
+    lat: float = Field(gt=-90, lt=90, description="Latitude in degrees")
     lng: Longitude
 
 
 class EvalActorsRequest(BaseModel):
-    riders: int = Field(0, ge=0, le=MAX_ACTORS_PER_TYPE)
-    restaurants: int = Field(0, ge=0, le=MAX_ACTORS_PER_TYPE)
-    customers: int = Field(0, ge=0, le=MAX_ACTORS_PER_TYPE)
+    riders: int = Field(0, ge=0, le=MAX_ACTORS)
+    restaurants: int = Field(0, ge=0, le=MAX_ACTORS)
+    customers: int = Field(0, ge=0, le=MAX_ACTORS)
     near: NearPoint = Field(description="Actors are placed randomly around this point")
     rider_capacity: int = Field(2, ge=1, le=5, description="Capacity given to every rider")
 

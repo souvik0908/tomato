@@ -30,6 +30,7 @@ from app.auth.security import (
     hash_refresh_token,
     new_refresh_token,
     verify_password,
+    waste_password_check,
 )
 from app.config import settings
 from app.errors import AppError
@@ -78,10 +79,19 @@ async def ensure_admin_exists(session: AsyncSession) -> None:
 
     Runs at startup. Safe to run on many instances at once: ON CONFLICT DO NOTHING
     means only one insert wins and the others do nothing.
+
+    If ADMIN_EMAIL already belongs to a non-admin account, startup fails loudly
+    instead of silently running with no admin.
     """
     email = settings.admin_email.lower()
-    if await session.scalar(select(User.id).where(User.email == email)):
+    existing_role = await session.scalar(select(User.role).where(User.email == email))
+    if existing_role == Role.ADMIN:
         return
+    if existing_role is not None:
+        raise RuntimeError(
+            f"ADMIN_EMAIL ({email}) already belongs to a '{existing_role}' account. "
+            "Set ADMIN_EMAIL to an unused email."
+        )
 
     await session.execute(
         insert(User)
@@ -126,9 +136,12 @@ async def login(session: AsyncSession, email: str, password: str) -> tuple[User,
         .where(User.email == email)
         .options(selectinload(User.restaurant), selectinload(User.rider))
     )
-    # Same error for "no such email" and "wrong password", so the response
-    # doesn't reveal which emails have accounts.
-    if user is None or not await verify_password(user.password_hash, password):
+    # "No such email" and "wrong password" give the same error AND take the
+    # same time, so neither reveals which emails have accounts.
+    if user is None:
+        await waste_password_check(password)
+        raise AppError(401, "INVALID_CREDENTIALS", "Email or password is incorrect")
+    if not await verify_password(user.password_hash, password):
         raise AppError(401, "INVALID_CREDENTIALS", "Email or password is incorrect")
 
     tokens = issue_tokens(session, user)

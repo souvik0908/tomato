@@ -27,7 +27,8 @@ router = APIRouter(prefix="/api/eval", tags=["eval (test hooks)"])
         "Creates real accounts and returns an `id` and access `token` for each "
         "(plus `capacity` for riders, and a `refresh_token` for everyone). "
         "Restaurants are placed randomly within `EVAL_SPREAD_METERS` of `near`. "
-        "Tokens last `EVAL_TOKEN_MINUTES`."
+        "Tokens last `EVAL_TOKEN_MINUTES`. At most `EVAL_MAX_ACTORS_PER_TYPE` "
+        "riders, restaurants and customers per request."
     ),
     responses=error_docs(
         (404, "NOT_FOUND", "The hook is disabled (EVAL_ENABLED=false)"),

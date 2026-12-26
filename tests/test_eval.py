@@ -68,8 +68,10 @@ async def test_eval_tokens_use_eval_lifetime(client, eval_enabled):  # I1.12
         {"riders": -1, "near": NEAR},
         {"riders": 1},
         {"riders": 1, "near": NEAR, "rider_capacity": 0},
+        {"riders": settings.eval_max_actors_per_type + 1, "near": NEAR},
+        {"riders": 1, "near": {"lat": 90, "lng": 0}},
     ],
-    ids=["negative-riders", "missing-near", "capacity-0"],
+    ids=["negative-riders", "missing-near", "capacity-0", "over-max", "near-pole"],
 )
 async def test_eval_hook_validation(client, eval_enabled, body):  # I1.13
     response = await client.post("/api/eval/actors", json=body)
