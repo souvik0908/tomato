@@ -29,6 +29,14 @@
   - Cancellation: customer only while `PLACED`; restaurant while `PLACED` or `ACCEPTED`; admin any time before `PICKED_UP`; nobody after pickup.
   - Visibility: the order's customer, restaurant, assigned rider and admins. Anyone else gets `404`.
   - `order_events` table records every status change (who, when, why). No list endpoint for now.
+- **Payments (chosen by user):**
+  - Signature: `X-Signature: t=<unix>,v1=<hex>`, HMAC-SHA256 of `"<t>.<raw body>"` with `WEBHOOK_SECRET`, constant-time compare. Missing or wrong signature: `401 INVALID_SIGNATURE`.
+  - Timestamp must be within `WEBHOOK_TOLERANCE_SECONDS` (300 by default, set in `.env`) of server time, past or future. Otherwise `401`.
+  - Idempotent by event `id`: a repeated event returns `200` and changes nothing.
+  - `payment.succeeded` with an unknown `order_id`: `404 ORDER_NOT_FOUND`. `amount` different from the order `total`: `422 AMOUNT_MISMATCH`, order stays unpaid. Neither of these is stored, so the provider can retry.
+  - Other event types (e.g. `payment.failed`): signature checked, event stored, `200`, nothing changes.
+  - Payment for an order that is already paid (different event id) or cancelled: event stored, `200`, order unchanged. Refunds are out of scope.
+  - Orders get `payment_status` (`UNPAID`/`PAID`), shown in the order JSON. `PLACED→ACCEPTED` needs `PAID` for everyone, admin included (`409 PAYMENT_REQUIRED`).
 - Validation errors return `422` (FastAPI default) with code `VALIDATION_ERROR`.
 
 ## Proposed stack
@@ -127,9 +135,10 @@ tests/              # unit + integration (dispatch races)
 - [x] Tests U2.1–U2.7, I2.1–I2.17; README and OpenAPI docs updated
 
 ### Phase 3 — Payments (M6)
-- [ ] `POST /api/payments/webhook`: raw-body capture, signature check, timestamp tolerance
-- [ ] Idempotent by event `id`; marks the order `PAID`
-- [ ] Block `PLACED→ACCEPTED` until paid
+- [x] `POST /api/payments/webhook`: raw-body capture, signature check, timestamp tolerance
+- [x] Idempotent by event `id`; marks the order `PAID`
+- [x] Block `PLACED→ACCEPTED` until paid
+- [x] Tests U3.1–U3.5, I3.1–I3.13; README and OpenAPI docs updated
 
 ### Phase 4 — Rider locations (M3)
 - [ ] `POST /api/riders/:id/location` writes Redis GEO, last-seen and current position

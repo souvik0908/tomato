@@ -18,6 +18,7 @@ from app.errors import error_response, register_error_handlers
 from app.eval.router import router as eval_router
 from app.menu.router import router as menu_router
 from app.orders.router import router as orders_router
+from app.payments.router import router as payments_router
 from app.redis_client import redis
 
 
@@ -40,6 +41,7 @@ register_error_handlers(app)
 app.include_router(auth_router)
 app.include_router(orders_router)
 app.include_router(menu_router)
+app.include_router(payments_router)
 app.include_router(eval_router)
 
 

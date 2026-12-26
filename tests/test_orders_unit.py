@@ -93,7 +93,8 @@ def test_order_json_uses_plain_numbers():  # U2.6
     now = datetime.now(UTC)
     order = Order(
         id=uuid.uuid4(), customer_id=uuid.uuid4(), restaurant_id=uuid.uuid4(), rider_id=None,
-        status="PLACED", total=Decimal("530.50"), delivery_lat=1.0, delivery_lng=2.0,
+        status="PLACED", total=Decimal("530.50"), payment_status="UNPAID",
+        delivery_lat=1.0, delivery_lng=2.0,
         delivery_address="x", cancel_reason=None, created_at=now, updated_at=now,
         items=[
             OrderItem(menu_item_id=None, name="A", unit_price=Decimal("250.00"), quantity=2),

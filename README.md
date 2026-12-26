@@ -4,7 +4,7 @@ Backend for a food delivery service handling about 50,000 orders a day in one ci
 
 The full brief is in [`REQUIREMENTS.md`](REQUIREMENTS.md), and the build plan and checklist are in [`PLAN.md`](PLAN.md).
 
-> **Status:** Phase 0 (setup), Phase 1 (auth, roles, eval hook) and Phase 2 (menus, orders, state machine) are done. The other features are added module by module; see [Feature status](#feature-status).
+> **Status:** Phase 0 (setup), Phase 1 (auth, roles, eval hook), Phase 2 (menus, orders, state machine) and Phase 3 (payment webhook) are done. The other features are added module by module; see [Feature status](#feature-status).
 
 ---
 
@@ -16,8 +16,8 @@ The full brief is in [`REQUIREMENTS.md`](REQUIREMENTS.md), and the build plan an
 | Auth: register, login, refresh, logout, roles (JWT), validation | M1 | Done |
 | Eval test hook `POST /api/eval/actors` | Test hook | Done |
 | Restaurant menus (add, edit, delete, view) | — | Done |
-| Order state machine, idempotent creation | M2 | Done (payment gate comes with M6) |
-| Payment webhook (signed, idempotent) | M6 | Not started |
+| Order state machine, idempotent creation | M2 | Done |
+| Payment webhook (signed, idempotent), accept only after payment | M6 | Done |
 | Rider location pings, offline after 60s | M3 | Not started |
 | Queue-driven dispatch, 30s offers, race safety | M4 | Not started |
 | Live tracking over SSE with ETA | M5 | Not started |
@@ -67,6 +67,7 @@ Every setting is required. The app refuses to start and names any missing variab
 | `ADMIN_EMAIL` | Email of the admin account created at startup if missing. If it already belongs to a non-admin account, the app refuses to start. | any unused email |
 | `ADMIN_PASSWORD` | Password of that admin account | a strong password |
 | `WEBHOOK_SECRET` | Secret for verifying payment webhook signatures | `whsec_aiopen_r2_test` (required value for the graders' tests) |
+| `WEBHOOK_TOLERANCE_SECONDS` | A webhook signed more than this many seconds ago (or ahead) is rejected, so captured requests can't be replayed | `300` |
 | `EVAL_ENABLED` | Turns on the `POST /api/eval/actors` test hook | `true` for local testing, `false` in real production |
 | `EVAL_TOKEN_MINUTES` | Lifetime of access tokens handed out by the eval hook | `1440` (24 hours) |
 | `EVAL_SPREAD_METERS` | Eval restaurants are placed randomly within this distance of `near` | `2000` |
@@ -223,7 +224,7 @@ curl -X POST http://localhost:8010/api/orders -H "Authorization: Bearer <custome
 Response (`201`), also returned by `GET /api/orders/{id}`:
 ```json
 {
-  "id": "...", "status": "PLACED", "total": 530.0,
+  "id": "...", "status": "PLACED", "total": 530.0, "payment_status": "UNPAID",
   "customer_id": "...", "restaurant_id": "...", "rider_id": null,
   "items": [{ "menu_item_id": "...", "name": "Chicken Biryani", "unit_price": 250.0, "quantity": 2, "line_total": 500.0 },
             { "menu_item_id": null, "name": "Extra raita", "unit_price": 30.0, "quantity": 1, "line_total": 30.0 }],
@@ -251,6 +252,39 @@ PLACED ──► ACCEPTED ──► READY ──► PICKED_UP ──► DELIVERE
 
 If two requests change the same order at the same moment, exactly one wins; the other gets `409`. Every change is recorded in the `order_events` table (who, from, to, reason, when).
 
+**Payment first:** `PLACED → ACCEPTED` is only allowed once the order's `payment_status` is `PAID` (set by the payment webhook below). Until then everyone, admin included, gets `409 PAYMENT_REQUIRED`. Cancelling an unpaid order is allowed.
+
+### Payment webhook
+`POST /api/payments/webhook` is called by the payment provider, not by users. There is no login; the signature is the authentication.
+```
+X-Signature: t=<unix seconds>,v1=<hex HMAC-SHA256(WEBHOOK_SECRET, "<t>.<raw body>")>
+```
+```json
+{"id": "evt_123", "type": "payment.succeeded", "data": {"order_id": "<order id>", "amount": 530.0}}
+```
+Signing an event from the command line (for manual testing):
+```bash
+BODY='{"id":"evt_123","type":"payment.succeeded","data":{"order_id":"<order id>","amount":530.0}}'
+T=$(date +%s)
+SIG=$(printf '%s' "$T.$BODY" | openssl dgst -sha256 -hmac "whsec_aiopen_r2_test" | sed 's/^.* //')
+curl -X POST http://localhost:8010/api/payments/webhook -H "Content-Type: application/json" \
+  -H "X-Signature: t=$T,v1=$SIG" -d "$BODY"
+```
+Response (`200`): `{"received": true, "duplicate": false, "result": "PAID"}`
+
+| Situation | Response | Order |
+|---|---|---|
+| `payment.succeeded`, amount equals `total` | `200`, `result: PAID` | becomes `PAID` |
+| Same event `id` sent again | `200`, `duplicate: true`, the original result | unchanged |
+| New event `id` for an already paid order | `200`, `result: ALREADY_PAID` | unchanged |
+| Payment for a cancelled order | `200`, `result: ORDER_CANCELLED` | unchanged (refunds are out of scope) |
+| Other event types (e.g. `payment.failed`) | `200`, `result: IGNORED` | unchanged |
+| Signature missing or wrong, or timestamp older/newer than `WEBHOOK_TOLERANCE_SECONDS` | `401 INVALID_SIGNATURE` | unchanged |
+| Unknown `order_id` | `404 ORDER_NOT_FOUND` (not stored, so a retry can succeed later) | — |
+| `amount` differs from `total` | `422 AMOUNT_MISMATCH` with `expected` and `received` (not stored) | stays `UNPAID` |
+
+`amount` is in rupees, like `total`; `560` and `560.0` are both accepted.
+
 ### Error format
 Every error, from any endpoint, has the same shape:
 ```json
@@ -271,6 +305,7 @@ Every error, from any endpoint, has the same shape:
 | 401 | `TOKEN_EXPIRED` | Access token has expired (use `/api/auth/refresh`) |
 | 401 | `INVALID_CREDENTIALS` | Wrong email or password |
 | 401 | `REFRESH_TOKEN_INVALID` | Refresh token is unknown, already used, revoked or expired |
+| 401 | `INVALID_SIGNATURE` | Payment webhook signature is missing, malformed, wrong, or too old |
 | 403 | `FORBIDDEN` | Your role isn't allowed to do this |
 | 404 | `NOT_FOUND` | Unknown route (or eval hook disabled) |
 | 404 | `USER_NOT_FOUND` | The account behind a token no longer exists |
@@ -282,9 +317,11 @@ Every error, from any endpoint, has the same shape:
 | 409 | `IDEMPOTENCY_KEY_REUSED` | This `Idempotency-Key` was already used for a different order (`details.order_id`) |
 | 409 | `INVALID_TRANSITION` | The status change isn't allowed from the current status (`details.allowed_next`) |
 | 409 | `STATUS_CONFLICT` | Someone else changed the order at the same moment; fetch it and retry |
+| 409 | `PAYMENT_REQUIRED` | Accepting an order that isn't paid yet |
 | 422 | `VALIDATION_ERROR` | Request body, query or path is invalid (`details.errors` lists each field) |
 | 422 | `ITEM_NOT_IN_RESTAURANT` | A `menu_item_id` isn't on this restaurant's menu (`details.not_in_restaurant`) |
 | 422 | `ITEM_UNAVAILABLE` | A menu item is switched off (`details.unavailable`) |
+| 422 | `AMOUNT_MISMATCH` | Payment amount differs from the order total (`details.expected`, `details.received`) |
 | 500 | `INTERNAL_ERROR` | Unexpected server error (internal details are never exposed) |
 | 503 | `SERVICE_UNAVAILABLE` | Health check: Postgres or Redis unreachable |
 
@@ -303,6 +340,7 @@ Every error, from any endpoint, has the same shape:
 | POST | `/api/orders` | Customer | Place an order (`Idempotency-Key` header required) |
 | GET | `/api/orders/{order_id}` | Order's customer/restaurant/rider, admin | View an order |
 | POST | `/api/orders/{order_id}/status` | Depends on the change (see table above) | Move an order to a new status |
+| POST | `/api/payments/webhook` | Signed (`X-Signature`) | Payment provider events |
 | POST | `/api/eval/actors` | Public, test-only | Create test actors (needs `EVAL_ENABLED=true`) |
 | GET | `/health` | Public | Checks Postgres and Redis |
 | GET | `/docs` | Public | OpenAPI docs |
@@ -344,6 +382,12 @@ app/
     schemas.py       Order request/response shapes
     service.py       Create (idempotent), view, change status (race-safe)
     router.py        /api/orders/* endpoints
+  payments/
+    signature.py     Sign and verify X-Signature (HMAC-SHA256, timestamp window)
+    models.py        payment_events table
+    schemas.py       Webhook event and response shapes
+    service.py       Process an event idempotently, mark orders paid
+    router.py        POST /api/payments/webhook
 migrations/        Alembic database migrations
 tests/             Unit and integration tests (cases listed in TEST_CASES.md)
 ```
@@ -356,16 +400,24 @@ tests/             Unit and integration tests (cases listed in TEST_CASES.md)
 ### How orders work
 1. **Create**: the service first looks for an order with this customer's `Idempotency-Key`. If found, it compares a SHA-256 fingerprint of the request body: same body returns the saved order, different body is `409`. Otherwise it prices the items from the menu, inserts the order and its items, and records a `PLACED` event in one transaction. A unique constraint on (customer, key) means two identical requests arriving together still create one order: the loser's insert fails, it rolls back and returns the winner's order.
 2. **Change status**: `state_machine.check_transition` checks that the change is legal and the caller's role may make it. Then one conditional `UPDATE orders SET status = new WHERE id = ... AND status = current` applies it. If another request changed the order in between, zero rows match and the caller gets `409 STATUS_CONFLICT`, so two changes can never both win. The event row is written in the same transaction.
-3. **Money** is stored as `NUMERIC(12,2)` and handled as `Decimal` in code (no float rounding errors), then sent as a plain JSON number.
+3. **Accepting** needs `payment_status = PAID`. This is checked before the status update; it's safe because an order never goes from paid back to unpaid.
+4. **Money** is stored as `NUMERIC(12,2)` and handled as `Decimal` in code (no float rounding errors), then sent as a plain JSON number.
+
+### How payments work
+1. **Signature first**: before the body is even validated, the raw request bytes are checked against `X-Signature` (HMAC-SHA256 with `WEBHOOK_SECRET`, constant-time comparison, timestamp within `WEBHOOK_TOLERANCE_SECONDS`). Anything else is `401`.
+2. **Seen before?** The provider's event `id` is the primary key of `payment_events`. If it's already there, the stored result is returned and nothing changes.
+3. **Mark paid**: for `payment.succeeded`, after checking the order exists and the amount matches, one conditional `UPDATE orders SET payment_status = 'PAID' WHERE payment_status = 'UNPAID' AND status <> 'CANCELLED'` runs, and the event is stored in the same transaction.
+4. **Same event twice at once**: both requests may pass step 2. The order row lock makes the second update wait and then match nothing, and the second insert of the same event id does nothing, so the second request just reports the first one's result as a duplicate.
 
 ### Data model
 - `users`: every account (email unique and stored lowercase, Argon2 password hash, role, name, phone).
 - `restaurants` / `riders`: extra details for those roles. They share the user's id, so a restaurant's id **is** its user id.
 - `refresh_tokens`: hashed refresh tokens with expiry and revocation time.
 - `menu_items`: a restaurant's dishes (name, price, available or not).
-- `orders`: customer, restaurant, rider (empty until dispatch), status, total, delivery location and address, idempotency key + body fingerprint (unique per customer), cancel reason. Indexed by customer, restaurant, rider and status.
+- `orders`: customer, restaurant, rider (empty until dispatch), status, total, payment status and paid time, delivery location and address, idempotency key + body fingerprint (unique per customer), cancel reason. Indexed by customer, restaurant, rider and status.
 - `order_items`: copies of name, unit price and quantity at order time (plus a link to the menu item, cleared if it's deleted).
 - `order_events`: history of every status change (from, to, who, role, reason, when).
+- `payment_events`: every processed webhook event, keyed by the provider's event id (type, order, amount, result, when).
 
 ---
 
@@ -380,10 +432,9 @@ Test cases are documented in [`TEST_CASES.md`](TEST_CASES.md) with IDs (e.g. `U1
 Current known limitations (updated as modules are built):
 
 **Not built yet**
-- Payments, rider locations, dispatch, tracking and AI support (see [Feature status](#feature-status)).
+- Rider locations, dispatch, tracking and AI support (see [Feature status](#feature-status)).
 
 **Orders and menus**
-- **Restaurants can accept unpaid orders for now.** The "accept only after payment" rule (M6) comes with the payment module.
 - **Riders can't be assigned yet.** `rider_id` is set by dispatch (built later), so until then only an admin can move an order past `READY`.
 - **Free-form items use the client's price.** Items sent with `name` + `unit_price` (allowed for compatibility with the graders' tests) are not checked against any menu. Real clients should order by `menu_item_id`.
 - **Delivery location is required.** An order without `delivery {lat, lng, address}` is rejected with `422`. If the graders send orders without it, their requests will fail (a known risk, chosen on purpose).
@@ -391,6 +442,15 @@ Current known limitations (updated as modules are built):
 - **Menus aren't paginated.** A restaurant's whole menu is returned at once (fine for normal menu sizes).
 - **No taxes, delivery fees, discounts or currency field.** `total` is simply the sum of item prices.
 - **Idempotency keys never expire.** A key can't be reused by the same customer, even much later.
+
+**Payments**
+- **Mock provider only.** There is no real payment gateway, no checkout flow and no way for a customer to start a payment; the order just waits for the webhook.
+- **No refunds.** A payment for a cancelled order is recorded (`ORDER_CANCELLED`) but no money is returned, and cancelling a paid order doesn't trigger a refund.
+- **`payment.failed` and other event types are ignored** (recorded, no effect). The order stays `UNPAID` and can still be paid later.
+- **The amount must match exactly, in rupees.** A provider that sends amounts in paise would get `422 AMOUNT_MISMATCH`.
+- **Body that isn't valid JSON gets `422`, not `401`.** FastAPI parses JSON before the signature check runs. Nothing is processed either way.
+- **No endpoint to list payment events**, and the `payment_events` table is never cleaned up.
+- **One webhook secret.** Rotating it means a short window where events signed with the old secret fail (the provider retries).
 - **Deployment is not set up yet.** It will target Render; on the free tier there are no background workers and web services sleep after about 15 minutes idle (details in `PLAN.md`).
 
 **Auth**

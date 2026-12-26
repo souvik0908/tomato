@@ -1,11 +1,14 @@
 """Small helpers shared by tests."""
 
+import json
 import uuid
 
 from sqlalchemy import update
 
+from app.config import settings
 from app.db import SessionLocal
 from app.orders.models import Order
+from app.payments.signature import signature_header
 
 DELIVERY = {"lat": 22.5800, "lng": 88.3700, "address": "12 Lake Road"}
 
@@ -33,6 +36,33 @@ def menu_order(restaurant: dict, *quantities: int) -> dict:
         if qty
     ]
     return {"restaurant_id": restaurant["id"], "items": items, "delivery": DELIVERY}
+
+
+def payment_event(order_id: str, amount, event_id: str | None = None, **overrides) -> dict:
+    """A payment.succeeded event in the format the brief defines."""
+    return {
+        "id": event_id or f"evt_{uuid.uuid4().hex}",
+        "type": "payment.succeeded",
+        "data": {"order_id": order_id, "amount": amount},
+        **overrides,
+    }
+
+
+async def send_webhook(client, event: dict, secret: str | None = None, timestamp=None):
+    """Sends an event signed like the payment provider would (over the exact raw bytes)."""
+    body = json.dumps(event).encode()
+    header = signature_header(secret or settings.webhook_secret, body, timestamp)
+    return await client.post(
+        "/api/payments/webhook",
+        content=body,
+        headers={"Content-Type": "application/json", "X-Signature": header},
+    )
+
+
+async def pay(client, order: dict) -> None:
+    """Pays for an order through the real webhook, so it can be accepted."""
+    response = await send_webhook(client, payment_event(order["id"], order["total"]))
+    assert response.status_code == 200, response.text
 
 
 async def assign_rider(order_id: str, rider_id: str) -> None:

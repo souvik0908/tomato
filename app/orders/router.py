@@ -101,13 +101,16 @@ async def get_order(order_id: uuid.UUID, user: CurrentUser, session: SessionDep)
         "| ACCEPTED | CANCELLED | restaurant, admin |\n"
         "| READY | CANCELLED | admin |\n\n"
         "Nobody can cancel after pickup. `DELIVERED` and `CANCELLED` are final. "
-        "`reason` is optional (stored as the cancel reason when cancelling)."
+        "`reason` is optional (stored as the cancel reason when cancelling).\n\n"
+        "**Payment:** `PLACED → ACCEPTED` needs `payment_status: PAID` (set by the payment "
+        "webhook), for every role including admin."
     ),
     responses=error_docs(
         *AUTH_ERRORS,
         (403, "FORBIDDEN", "Your role can't make this change (details list who can)"),
         ORDER_NOT_FOUND,
         (409, "INVALID_TRANSITION", "This change isn't legal from the current status"),
+        (409, "PAYMENT_REQUIRED", "The order isn't paid yet, so it can't be accepted"),
         (409, "STATUS_CONFLICT", "Someone else changed the status at the same moment"),
         VALIDATION_ERROR,
     ),

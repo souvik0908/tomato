@@ -8,7 +8,7 @@ from sqlalchemy import func, select
 
 from app.db import SessionLocal
 from app.orders.models import Order, OrderEvent
-from tests.helpers import DELIVERY, assign_rider, auth, menu_order, order_headers
+from tests.helpers import DELIVERY, assign_rider, auth, menu_order, order_headers, pay
 
 
 async def count_orders(customer_id: str) -> int:
@@ -41,14 +41,16 @@ async def world(make_actors):
 
 @pytest.fixture
 def place(client, world):
-    """Places an order as the world's customer and returns the order JSON."""
+    """Places (and by default pays for) an order as the world's customer; returns its JSON."""
 
-    async def _place(body: dict | None = None) -> dict:
+    async def _place(body: dict | None = None, paid: bool = True) -> dict:
         body = body or menu_order(world["restaurant"], 1)
         response = await client.post(
             "/api/orders", json=body, headers=order_headers(world["customer"]["token"])
         )
         assert response.status_code == 201, response.text
+        if paid:
+            await pay(client, response.json())
         return response.json()
 
     return _place

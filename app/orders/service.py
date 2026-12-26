@@ -26,7 +26,7 @@ from app.auth.security import TokenUser
 from app.errors import AppError
 from app.menu.models import MenuItem
 from app.money import round_money
-from app.orders.models import Order, OrderEvent, OrderItem
+from app.orders.models import Order, OrderEvent, OrderItem, PaymentStatus
 from app.orders.schemas import MenuItemLine, OrderCreate
 from app.orders.state_machine import OrderStatus, check_transition
 
@@ -204,6 +204,10 @@ async def change_status(
 
     # 2. The change must be legal, and allowed for this role.
     check_transition(current, target, user.role)
+    # A restaurant only starts cooking once the payment has succeeded (M6).
+    # Checking before the UPDATE is safe: an order never goes from PAID back to UNPAID.
+    if target == OrderStatus.ACCEPTED and order.payment_status != PaymentStatus.PAID:
+        raise AppError(409, "PAYMENT_REQUIRED", "The order can't be accepted until it is paid")
 
     # 3. Apply it only if nobody changed the status in the meantime.
     changes = {"status": target, "updated_at": datetime.now(UTC)}

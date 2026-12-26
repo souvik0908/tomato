@@ -1,7 +1,7 @@
 """
 Order tables.
 
-- orders:       one row per order, with its current status and total.
+- orders:       one row per order, with its current status, total and payment status.
 - order_items:  the dishes in an order. Name and price are COPIED at order
                 time, so later menu changes never alter past orders.
 - order_events: a timeline of every status change (who, when, why). Used
@@ -11,6 +11,7 @@ Order tables.
 import uuid
 from datetime import datetime
 from decimal import Decimal
+from enum import StrEnum
 
 from sqlalchemy import (
     CheckConstraint,
@@ -32,10 +33,20 @@ from app.money import MONEY_PRECISION, MONEY_SCALE
 STATUS_CHECK = "status IN ('PLACED', 'ACCEPTED', 'READY', 'PICKED_UP', 'DELIVERED', 'CANCELLED')"
 
 
+class PaymentStatus(StrEnum):
+    """Set to PAID by the payment webhook. It never goes back to UNPAID."""
+
+    UNPAID = "UNPAID"
+    PAID = "PAID"
+
+
 class Order(Base):
     __tablename__ = "orders"
     __table_args__ = (
         CheckConstraint(STATUS_CHECK, name="orders_status_valid"),
+        CheckConstraint(
+            "payment_status IN ('UNPAID', 'PAID')", name="orders_payment_status_valid"
+        ),
         # The same customer can't use the same Idempotency-Key for two orders.
         # This is what makes order creation idempotent, even under concurrent retries.
         UniqueConstraint("customer_id", "idempotency_key", name="orders_idempotency_key_unique"),
@@ -49,6 +60,10 @@ class Order(Base):
 
     status: Mapped[str] = mapped_column(String(20), index=True)
     total: Mapped[Decimal] = mapped_column(Numeric(MONEY_PRECISION, MONEY_SCALE))
+    payment_status: Mapped[str] = mapped_column(
+        String(10), default=PaymentStatus.UNPAID, server_default=PaymentStatus.UNPAID
+    )
+    paid_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
     delivery_lat: Mapped[float] = mapped_column(Float)
     delivery_lng: Mapped[float] = mapped_column(Float)

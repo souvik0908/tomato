@@ -29,7 +29,11 @@ class Settings(BaseSettings):
     admin_email: str
     admin_password: str
 
+    # Payment webhooks are signed with this secret.
     webhook_secret: str
+    # A webhook whose signed timestamp is further than this from "now" (either
+    # way) is rejected, so a captured request can't be replayed later.
+    webhook_tolerance_seconds: int
 
     # Turns on the POST /api/eval/actors test hook.
     eval_enabled: bool

@@ -114,3 +114,39 @@ Setup for most integration cases: actors from the eval hook (customer, restauran
 | I2.15 | Menu management | restaurant | add item; view menu; update price + switch off; delete; another restaurant updates it; customer adds an item | `201`; listed; updated; `204` then gone; `404 MENU_ITEM_NOT_FOUND`; `403` | Menu |
 | I2.16 | Past orders keep their price | order with a menu item | restaurant changes the price, then deletes the item | the old order still shows the original name and price | Menu |
 | I2.17 | Eval restaurants have a menu | `EVAL_ENABLED=true` | create 1 restaurant via the eval hook | response has `menu` with 3 items; `GET /api/restaurants/{id}/menu` lists the same 3 | Eval hook |
+
+Since Phase 3, tests that accept an order first pay for it through the signed webhook (helper `pay`).
+
+---
+
+## Phase 3 — Payments (M6)
+
+"Signed" below means the test builds `X-Signature` exactly as the brief describes, with `WEBHOOK_SECRET`.
+
+### Unit test cases
+
+| ID | Function | Input | Expected | Covers |
+|---|---|---|---|---|
+| U3.1 | `sign` | secret, timestamp, body | equals HMAC-SHA256 hex of `"<t>.<body>"` computed independently | M6 |
+| U3.2 | `verify_signature` | valid header; valid header with spaces after commas; two `v1` values where only the second is right | passes | M6 |
+| U3.3 | `verify_signature` | no header; `"abc"`; `t=abc,v1=..`; only `t=`; only `v1=` | `401 INVALID_SIGNATURE` | M6 |
+| U3.4 | `verify_signature` | signed with a different secret; body changed by one byte; timestamp in header changed | `401 INVALID_SIGNATURE` | M6 |
+| U3.5 | `verify_signature` | timestamp exactly `tolerance` seconds old; `tolerance + 1` seconds old; `tolerance + 1` seconds in the future | passes; `401`; `401` | M6 (replay window) |
+
+### Integration test cases
+
+| ID | Scenario | Setup | Steps | Expected | Covers |
+|---|---|---|---|---|---|
+| I3.1 | Payment succeeds | order placed (total 250) | signed `payment.succeeded` with `amount: 250` (an integer) | `200 {received: true, duplicate: false, result: "PAID"}`; order shows `payment_status: PAID`; one `payment_events` row | M6, contract |
+| I3.2 | Same event re-delivered | I3.1 done | send the identical event again | `200`, `duplicate: true`, `result: PAID`; still one row | M6 (idempotency) |
+| I3.3 | Same event, concurrently | order placed | 10 identical signed events at the same time | all `200`; exactly one has `duplicate: false`; one row; order `PAID` | M6 (race safety) |
+| I3.4 | Bad signature | order placed | no header; wrong secret; body changed after signing; unsigned JSON of the wrong shape | `401 INVALID_SIGNATURE` (signature is checked before the body's shape); order still `UNPAID`; nothing stored | M6 |
+| I3.5 | Old timestamp | order placed | event signed 10 minutes ago | `401 INVALID_SIGNATURE` | M6 (replay) |
+| I3.6 | Unknown order | none | signed payment for a random order id | `404 ORDER_NOT_FOUND`; nothing stored | M6 |
+| I3.7 | Wrong amount | order placed (total 250) | `amount: 200`; then the same event id with `amount: 250` | `422 AMOUNT_MISMATCH` with `expected`/`received`, order `UNPAID`; then `200 PAID` (the rejected event wasn't stored) | M6 |
+| I3.8 | Other event type | order placed | signed `payment.failed` for the order; send it again | `200 result: IGNORED`, order `UNPAID`; then `duplicate: true` | M6 |
+| I3.9 | Second payment, new event id | order paid | another `payment.succeeded` with a new id | `200 result: ALREADY_PAID`; stored | M6 |
+| I3.10 | Payment for a cancelled order | order cancelled by the customer | signed payment | `200 result: ORDER_CANCELLED`; order stays `CANCELLED` and `UNPAID` | M6 |
+| I3.11 | Malformed data | order placed | `payment.succeeded` without `amount`; with `order_id: "abc"` | `422 VALIDATION_ERROR` naming `body.data.amount` / `body.data.order_id` | M1 (validation) |
+| I3.12 | Accept only after payment | order placed | restaurant accepts; admin accepts; pay; restaurant accepts | `409 PAYMENT_REQUIRED` twice; then `200 ACCEPTED` | M6 |
+| I3.13 | New orders are unpaid | none | place an order | `payment_status: UNPAID` | M6 |

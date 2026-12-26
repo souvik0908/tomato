@@ -8,7 +8,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from app.auth.schemas import Latitude, Longitude
 from app.money import Money, Price, round_money
-from app.orders.models import Order
+from app.orders.models import Order, PaymentStatus
 from app.orders.state_machine import OrderStatus
 
 # ---------- Requests ----------
@@ -85,6 +85,9 @@ class OrderOut(BaseModel):
     id: uuid.UUID
     status: OrderStatus
     total: Money
+    payment_status: PaymentStatus = Field(
+        description="`PAID` once the payment webhook confirms it. Needed before ACCEPTED."
+    )
     customer_id: uuid.UUID
     restaurant_id: uuid.UUID
     rider_id: uuid.UUID | None
@@ -101,6 +104,7 @@ def order_out(order: Order) -> OrderOut:
         id=order.id,
         status=order.status,
         total=order.total,
+        payment_status=order.payment_status,
         customer_id=order.customer_id,
         restaurant_id=order.restaurant_id,
         rider_id=order.rider_id,
