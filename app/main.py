@@ -6,6 +6,7 @@ Run locally with:  uv run uvicorn app.main:app --reload --port 8010
 OpenAPI docs are served at /docs.
 """
 
+import asyncio
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
@@ -13,14 +14,18 @@ from sqlalchemy import text
 
 from app.auth.router import router as auth_router
 from app.auth.service import ensure_admin_exists
+from app.config import settings
 from app.db import SessionLocal, engine
+from app.dispatch.router import router as dispatch_router
 from app.errors import error_response, register_error_handlers
 from app.eval.router import router as eval_router
 from app.menu.router import router as menu_router
 from app.orders.router import router as orders_router
 from app.payments.router import router as payments_router
+from app.queue import close_queue
 from app.redis_client import redis
 from app.riders.router import router as riders_router
+from app.worker import build_worker, stop_worker
 
 
 @asynccontextmanager
@@ -28,7 +33,19 @@ async def lifespan(app: FastAPI):
     # Runs once when the server starts.
     async with SessionLocal() as session:
         await ensure_admin_exists(session)
+
+    # Optionally run the queue worker in this process (one service instead of two).
+    # It still runs jobs in the background, never inside a request.
+    worker = build_worker() if settings.run_worker_in_api else None
+    worker_task = asyncio.create_task(worker.async_run()) if worker else None
+
     yield
+
+    # Runs once when the server stops.
+    if worker:
+        await stop_worker(worker)
+        worker_task.cancel()
+    await close_queue()
 
 
 app = FastAPI(
@@ -43,6 +60,7 @@ app.include_router(auth_router)
 app.include_router(orders_router)
 app.include_router(menu_router)
 app.include_router(riders_router)
+app.include_router(dispatch_router)
 app.include_router(payments_router)
 app.include_router(eval_router)
 

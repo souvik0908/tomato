@@ -2,8 +2,8 @@
 Request/response shapes for the eval test hook.
 
 The field names here are fixed by the graders' automated tests; do not rename them.
-`refresh_token` (everyone), `menu` (restaurants) and `lat`/`lng` (riders) are
-extra fields we add on top of the required ones.
+`refresh_token` (everyone), `menu` (restaurants) and `lat`/`lng` (riders and
+restaurants) are extra fields we add on top of the required ones.
 """
 
 import uuid
@@ -62,6 +62,8 @@ class EvalMenuItem(BaseModel):
 
 
 class EvalRestaurant(EvalActor):
+    lat: float = Field(description="Pickup location")
+    lng: float
     menu: list[EvalMenuItem] = Field(description="Menu seeded for this restaurant")
 
 

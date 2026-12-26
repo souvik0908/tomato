@@ -135,6 +135,8 @@ async def create_eval_actors(session: AsyncSession, req: EvalActorsRequest) -> E
         restaurants=[
             EvalRestaurant(
                 **tokens_for(r),
+                lat=r.restaurant.lat,
+                lng=r.restaurant.lng,
                 menu=[EvalMenuItem(id=i.id, name=i.name, price=i.price) for i in menus[r.id]],
             )
             for r in restaurants

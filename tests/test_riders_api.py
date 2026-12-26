@@ -1,14 +1,13 @@
 """Integration tests for rider locations (TEST_CASES.md I4.1 to I4.10)."""
 
 import json
-import random
 import time
 import uuid
 
 import pytest
 
 from app.config import settings
-from app.geo import METERS_PER_DEGREE_LAT, distance_meters
+from app.geo import distance_meters
 from app.redis_client import redis
 from app.riders.service import (
     GEO_KEY,
@@ -18,16 +17,7 @@ from app.riders.service import (
     record_ping,
     remove_offline_riders,
 )
-from tests.helpers import auth
-
-
-def lonely_spot() -> tuple[float, float]:
-    """A random spot, so other tests' riders (also in Redis) aren't nearby."""
-    return random.uniform(-60, 60), random.uniform(-179, 179)
-
-
-def north_of(lat: float, lng: float, meters: float) -> tuple[float, float]:
-    return lat + meters / METERS_PER_DEGREE_LAT, lng
+from tests.helpers import auth, lonely_spot, north_of
 
 
 async def ping(client, rider: dict, body: dict, as_token: str | None = None):

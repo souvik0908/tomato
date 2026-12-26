@@ -4,7 +4,7 @@ Backend for a food delivery service handling about 50,000 orders a day in one ci
 
 The full brief is in [`REQUIREMENTS.md`](REQUIREMENTS.md), and the build plan and checklist are in [`PLAN.md`](PLAN.md).
 
-> **Status:** Phase 0 (setup), Phase 1 (auth, roles, eval hook), Phase 2 (menus, orders, state machine), Phase 3 (payment webhook) and Phase 4 (rider locations) are done. The other features are added module by module; see [Feature status](#feature-status).
+> **Status:** Phase 0 (setup), Phase 1 (auth, roles, eval hook), Phase 2 (menus, orders, state machine), Phase 3 (payment webhook), Phase 4 (rider locations) and Phase 5 (dispatch) are done. The other features are added module by module; see [Feature status](#feature-status).
 
 ---
 
@@ -18,8 +18,8 @@ The full brief is in [`REQUIREMENTS.md`](REQUIREMENTS.md), and the build plan an
 | Restaurant menus (add, edit, delete, view) | — | Done |
 | Order state machine, idempotent creation | M2 | Done |
 | Payment webhook (signed, idempotent), accept only after payment | M6 | Done |
-| Rider location pings, offline after 60s | M3 | Done (the periodic cleanup is scheduled once the worker exists, in Phase 5) |
-| Queue-driven dispatch, 30s offers, race safety | M4 | Not started |
+| Rider location pings, offline after 60s | M3 | Done |
+| Queue-driven dispatch, 30s offers, race safety | M4 | Done |
 | Live tracking over SSE with ETA | M5 | Not started |
 | AI support + delay classification | M7 | Not started |
 | Dispatch race tests, simulator | G1, G2 | Not started |
@@ -32,6 +32,7 @@ The full brief is in [`REQUIREMENTS.md`](REQUIREMENTS.md), and the build plan an
 - **Python 3.11+** with **FastAPI** (API + OpenAPI docs) and **Pydantic** (validation)
 - **PostgreSQL** via SQLAlchemy (async) and **Alembic** migrations: accounts, orders, offers, payments
 - **Redis**: rider locations, presence, and realtime messages
+- **arq** (job queue on Redis): the dispatch worker
 - **JWT** access tokens (PyJWT) and **Argon2** password hashing
 - **uv** for dependencies, **pytest** for tests, **ruff** for linting
 - **Docker Compose** for local Postgres and Redis
@@ -69,6 +70,10 @@ Every setting is required. The app refuses to start and names any missing variab
 | `WEBHOOK_SECRET` | Secret for verifying payment webhook signatures | `whsec_aiopen_r2_test` (required value for the graders' tests) |
 | `WEBHOOK_TOLERANCE_SECONDS` | A webhook signed more than this many seconds ago (or ahead) is rejected, so captured requests can't be replayed | `300` |
 | `RIDER_OFFLINE_SECONDS` | A rider with no location ping for this many seconds is offline (not offered orders) | `60` |
+| `DISPATCH_RADII_METERS` | Search radii around the restaurant, tried in order (JSON list) | `[3000,5000,8000]` |
+| `OFFER_TIMEOUT_SECONDS` | How long a rider has to accept an offer | `30` |
+| `DISPATCH_RETRY_SECONDS` | How often orders still waiting for a rider are retried. Must divide 60 (e.g. 5, 10, 15, 20, 30). | `10` |
+| `RUN_WORKER_IN_API` | `true`: the dispatch worker runs inside the API process (one process to run, e.g. Render's free tier). `false`: run it separately (step 5b). | `true` locally, `false` when a separate worker runs |
 | `EVAL_ENABLED` | Turns on the `POST /api/eval/actors` test hook | `true` for local testing, `false` in real production |
 | `EVAL_TOKEN_MINUTES` | Lifetime of access tokens handed out by the eval hook | `1440` (24 hours) |
 | `EVAL_SPREAD_METERS` | Eval restaurants are placed randomly within this distance of `near` | `2000` |
@@ -94,6 +99,12 @@ uv run uvicorn app.main:app --reload --port 8010
 - Health check: http://localhost:8010/health
 
 Any free port works; 8010 is just an example. On startup, the admin account from `ADMIN_EMAIL` / `ADMIN_PASSWORD` is created if it doesn't exist yet.
+
+### 5b. Run the dispatch worker (only if `RUN_WORKER_IN_API=false`)
+```bash
+uv run arq app.worker.WorkerSettings
+```
+Without a worker (in either form), orders reach `READY` but are never offered to riders. Several workers can run at once; each job runs on only one of them.
 
 ### 6. Run the tests
 Postgres and Redis must be running (step 3).
@@ -178,6 +189,7 @@ Response (`200`):
   "riders":      [{ "id": "...", "token": "eyJ...", "refresh_token": "...", "capacity": 2,
                     "lat": 22.5791, "lng": 88.3673 }],
   "restaurants": [{ "id": "...", "token": "eyJ...", "refresh_token": "...",
+                    "lat": 22.5702, "lng": 88.3591,
                     "menu": [{ "id": "...", "name": "Chicken Biryani", "price": 250.0 }, "..."] }],
   "customers":   [{ "id": "...", "token": "eyJ...", "refresh_token": "..." }]
 }
@@ -185,7 +197,7 @@ Response (`200`):
 - Actors are real accounts, created through the same code as `/api/auth/register`.
 - Each restaurant gets a ready-made menu (Chicken Biryani 250, Paneer Roll 120, Mango Lassi 60), so tests can order straight away.
 - `token` is an access token valid for `EVAL_TOKEN_MINUTES` (24 hours by default), so long test runs don't hit expiry.
-- Restaurants and riders are placed randomly within `EVAL_SPREAD_METERS` (2 km by default) of `near`. `near.lat` must be within ±85°.
+- Restaurants and riders are placed randomly within `EVAL_SPREAD_METERS` (2 km by default) of `near`, and their `lat`/`lng` are returned. `near.lat` must be within ±85°.
 - Riders start **online** at their returned `lat`/`lng`, as if they had just sent a location ping. Like any rider, they go offline after `RIDER_OFFLINE_SECONDS` (60) without a ping.
 - At most `EVAL_MAX_ACTORS_PER_TYPE` (200 by default) of each type per request.
 
@@ -302,6 +314,31 @@ Response (`200`):
 - Extra fields (`heading`, `speed`, ...) are accepted and ignored. Latitude must be within ±85.05° (a Redis GEO limit).
 - Only the latest position is kept; there is no location history.
 
+### Rider offers (dispatch)
+When a restaurant marks an order `READY` (and it's paid, since it was accepted), the worker offers it to the nearest free online rider. The rider sees it in their offers and has `OFFER_TIMEOUT_SECONDS` (30) to answer.
+```bash
+# The rider's open offers (the rider themself, or an admin)
+curl http://localhost:8010/api/riders/<rider_id>/offers -H "Authorization: Bearer <rider_token>"
+```
+Response (`200`):
+```json
+{ "offers": [{ "offer_id": "...", "order_id": "...", "status": "PENDING",
+               "expires_at": "2026-12-26T19:02:43.195Z", "distance_meters": 870.5 }] }
+```
+```bash
+# Accept: the order is now this rider's (order.rider_id is set; status stays READY until PICKED_UP)
+curl -X POST http://localhost:8010/api/riders/<rider_id>/offers/<offer_id>/accept -H "Authorization: Bearer <rider_token>"
+
+# Reject: the next rider gets the offer straight away
+curl -X POST http://localhost:8010/api/riders/<rider_id>/offers/<offer_id>/reject -H "Authorization: Bearer <rider_token>"
+```
+Both return the offer with its new `status` (`ACCEPTED` or `REJECTED`). Only the rider themself may accept or reject.
+
+- **Who is asked:** online riders within 3 km of the restaurant, nearest first; if none is free, 5 km, then 8 km (`DISPATCH_RADII_METERS`). A rider is free if their orders in hand plus their open offers are below their capacity.
+- **One offer at a time per order.** If it expires or is rejected, the next nearest free rider is asked. A rider who passed is skipped until everyone in range has been tried; then the search starts over.
+- **Nobody free:** retried every `DISPATCH_RETRY_SECONDS` (10) until a rider accepts or the order is cancelled.
+- **Cancelling** an order withdraws its open offer (`CANCELLED`). **Delivering or cancelling** frees a slot in the rider's capacity.
+
 ### Error format
 Every error, from any endpoint, has the same shape:
 ```json
@@ -329,12 +366,17 @@ Every error, from any endpoint, has the same shape:
 | 404 | `RESTAURANT_NOT_FOUND` | Unknown restaurant id |
 | 404 | `MENU_ITEM_NOT_FOUND` | Menu item doesn't exist or belongs to another restaurant |
 | 404 | `ORDER_NOT_FOUND` | Order doesn't exist or you may not see it |
+| 404 | `OFFER_NOT_FOUND` | No such offer for this rider |
 | 405 | `METHOD_NOT_ALLOWED` | Wrong HTTP method for a route |
 | 409 | `EMAIL_TAKEN` | An account with this email already exists |
 | 409 | `IDEMPOTENCY_KEY_REUSED` | This `Idempotency-Key` was already used for a different order (`details.order_id`) |
 | 409 | `INVALID_TRANSITION` | The status change isn't allowed from the current status (`details.allowed_next`) |
 | 409 | `STATUS_CONFLICT` | Someone else changed the order at the same moment; fetch it and retry |
 | 409 | `PAYMENT_REQUIRED` | Accepting an order that isn't paid yet |
+| 409 | `OFFER_EXPIRED` | The offer's time ran out |
+| 409 | `OFFER_NOT_PENDING` | The offer was already accepted, rejected or cancelled (`details.status`) |
+| 409 | `RIDER_AT_CAPACITY` | The rider already carries as many orders as their capacity allows |
+| 409 | `ORDER_UNAVAILABLE` | The order no longer needs a rider |
 | 422 | `VALIDATION_ERROR` | Request body, query or path is invalid (`details.errors` lists each field) |
 | 422 | `ITEM_NOT_IN_RESTAURANT` | A `menu_item_id` isn't on this restaurant's menu (`details.not_in_restaurant`) |
 | 422 | `ITEM_UNAVAILABLE` | A menu item is switched off (`details.unavailable`) |
@@ -359,6 +401,9 @@ Every error, from any endpoint, has the same shape:
 | POST | `/api/orders/{order_id}/status` | Depends on the change (see table above) | Move an order to a new status |
 | POST | `/api/payments/webhook` | Signed (`X-Signature`) | Payment provider events |
 | POST | `/api/riders/{rider_id}/location` | That rider | Send current location (every 5 s) |
+| GET | `/api/riders/{rider_id}/offers` | That rider, admin | Open offers |
+| POST | `/api/riders/{rider_id}/offers/{offer_id}/accept` | That rider | Accept an offer |
+| POST | `/api/riders/{rider_id}/offers/{offer_id}/reject` | That rider | Reject an offer |
 | POST | `/api/eval/actors` | Public, test-only | Create test actors (needs `EVAL_ENABLED=true`) |
 | GET | `/health` | Public | Checks Postgres and Redis |
 | GET | `/docs` | Public | OpenAPI docs |
@@ -371,7 +416,9 @@ Each feature is a module with the same layers: the **router** handles HTTP only,
 
 ```
 app/
-  main.py          FastAPI app: error handlers, routers, startup (admin seed)
+  main.py          FastAPI app: error handlers, routers, startup (admin seed, in-process worker)
+  queue.py         Puts jobs on the arq queue (dispatch an order, expire an offer)
+  worker.py        The arq worker: job functions and scheduled jobs
   config.py        Settings, all read from environment variables / .env
   errors.py        AppError, one consistent error format, error docs helper
   db.py            Postgres connection pool, per-request sessions (SessionDep)
@@ -410,6 +457,11 @@ app/
     schemas.py       Location ping request/response shapes
     service.py       Record pings, find online riders nearby, remove offline riders (Redis)
     router.py        POST /api/riders/{id}/location
+  dispatch/
+    models.py        offers table
+    schemas.py       Offer response shapes
+    service.py       Find a rider, make/accept/reject/expire offers (race-safe)
+    router.py        /api/riders/{id}/offers endpoints
 migrations/        Alembic database migrations
 tests/             Unit and integration tests (cases listed in TEST_CASES.md)
 ```
@@ -439,7 +491,24 @@ Pings arrive every 5 seconds per rider and only the latest position matters, so 
 
 One ping is one round trip to Redis: the three commands above run together as a transaction.
 
-**Online** means "last ping at most `RIDER_OFFLINE_SECONDS` ago". The nearest-rider search (used by dispatch) checks each candidate's last-seen time itself, so a rider drops out at exactly 60 s with no background job. A separate cleanup (`remove_offline_riders`) deletes stale riders from both sets in one atomic Redis script, so a rider who pings mid-cleanup can't be removed by mistake. The dispatch worker will run it every few seconds (Phase 5).
+**Online** means "last ping at most `RIDER_OFFLINE_SECONDS` ago". The nearest-rider search (used by dispatch) checks each candidate's last-seen time itself, so a rider drops out at exactly 60 s with no background job. A separate cleanup (`remove_offline_riders`) deletes stale riders from both sets in one atomic Redis script, so a rider who pings mid-cleanup can't be removed by mistake. The worker runs it every 5 seconds.
+
+### How dispatch works
+Dispatch never runs inside an HTTP request. The API only puts jobs on the **arq** queue (in Redis); the **worker** runs them.
+
+```
+restaurant marks READY ──► job dispatch:<order> ──► worker: nearest free rider ──► offer (PENDING, 30 s)
+                                                                                     │
+               ┌───────────── rider rejects, or job expire:<offer> after 30 s ◄──────┤
+               ▼                                                                     ▼
+        next nearest rider                                       rider accepts: order.rider_id set
+```
+1. **Jobs:** `dispatch:<order id>` finds a rider and makes an offer. `expire:<offer id>` runs 30 s later and, if the offer is still pending, expires it and dispatches again. Job ids are unique, so the same order is never queued twice at once.
+2. **Safety net:** every `DISPATCH_RETRY_SECONDS` a scheduled job expires overdue offers and re-queues every `READY` order with no rider and no open offer. This retries orders nobody was free for, and recovers from lost jobs or a worker restart.
+3. **Making an offer** locks the order row, then the rider row, and re-checks everything inside the transaction: the order still needs a rider, has no open offer, and the rider is still free. A partial unique index (one `PENDING` offer per order) backs this up in the database.
+4. **Accepting** locks the order, then in one transaction: marks the offer `ACCEPTED` only if it's still pending and unexpired (`UPDATE ... WHERE status='PENDING' AND expires_at > now()`), raises the rider's `active_load` only if below capacity, and sets `orders.rider_id` only if still empty. If any step matches nothing, everything rolls back and the rider gets a `409`. So twenty riders accepting at once produce exactly one winner, and a rider can never exceed capacity (a database check constraint, `active_load <= capacity`, guarantees it too).
+5. **Releasing:** `DELIVERED` or `CANCELLED` lowers the rider's `active_load` by one; `CANCELLED` also withdraws the open offer.
+6. **Locks are always taken in the same order** (order, then rider, then offer), so two transactions can't deadlock each other.
 
 ### Data model
 - `users`: every account (email unique and stored lowercase, Argon2 password hash, role, name, phone).
@@ -450,7 +519,9 @@ One ping is one round trip to Redis: the three commands above run together as a 
 - `order_items`: copies of name, unit price and quantity at order time (plus a link to the menu item, cleared if it's deleted).
 - `order_events`: history of every status change (from, to, who, role, reason, when).
 - `payment_events`: every processed webhook event, keyed by the provider's event id (type, order, amount, result, when).
-- Redis: `riders:geo` (positions) and `riders:last_seen` (last ping times); see [How rider locations work](#how-rider-locations-work).
+- `riders.active_load`: orders the rider currently carries (accepted, not yet delivered or cancelled). Always between 0 and `capacity` (database check constraint).
+- `offers`: every offer made (order, rider, status `PENDING`/`ACCEPTED`/`REJECTED`/`EXPIRED`/`CANCELLED`, round, distance, created, expires, answered). At most one `PENDING` offer per order (partial unique index); indexed by order and by rider + status.
+- Redis: `riders:geo` (positions) and `riders:last_seen` (last ping times); see [How rider locations work](#how-rider-locations-work). The arq queue also keeps its jobs in Redis.
 
 ---
 
@@ -465,10 +536,9 @@ Test cases are documented in [`TEST_CASES.md`](TEST_CASES.md) with IDs (e.g. `U1
 Current known limitations (updated as modules are built):
 
 **Not built yet**
-- Dispatch, tracking and AI support (see [Feature status](#feature-status)).
+- Tracking and AI support (see [Feature status](#feature-status)).
 
 **Orders and menus**
-- **Riders can't be assigned yet.** `rider_id` is set by dispatch (built later), so until then only an admin can move an order past `READY`.
 - **Free-form items use the client's price.** Items sent with `name` + `unit_price` (allowed for compatibility with the graders' tests) are not checked against any menu. Real clients should order by `menu_item_id`.
 - **Delivery location is required.** An order without `delivery {lat, lng, address}` is rejected with `422`. If the graders send orders without it, their requests will fail (a known risk, chosen on purpose).
 - **No order list endpoints** (e.g. "my orders", a restaurant's queue) and no endpoint to read an order's status history; only `GET /api/orders/{id}`.
@@ -485,8 +555,17 @@ Current known limitations (updated as modules are built):
 - **No endpoint to list payment events**, and the `payment_events` table is never cleaned up.
 - **One webhook secret.** Rotating it means a short window where events signed with the old secret fail (the provider retries).
 
+**Dispatch**
+- **Nearest by straight-line distance,** not road distance or travel time.
+- **One rider asked at a time.** With many riders declining or ignoring offers, an order can take several 30 s rounds to be taken.
+- **Orders wait forever** if no rider is ever free within 8 km; there is no automatic cancel or customer notice yet.
+- **No rider-side "unassign".** Once accepted, only an admin can cancel (`READY → CANCELLED`); the rider can't hand the order back.
+- **A stopped worker means no dispatch.** Orders stay `READY` until a worker runs again; the safety net then picks them up.
+- **The offers table is never cleaned up.** Every offer is kept.
+- **The in-process worker** (`RUN_WORKER_IN_API=true`) shares the API's CPU. Under heavy load, run it separately.
+- **Retry timing must divide 60.** The scheduler runs on clock seconds, so `DISPATCH_RETRY_SECONDS` must be e.g. 5, 10, 15, 20 or 30.
+
 **Rider locations**
-- **Stale riders aren't cleaned out of Redis yet.** They're already excluded from the nearest-rider search after 60 s, but they stay in the Redis sets until the cleanup runs, and it's only scheduled once the worker exists (Phase 5).
 - **No location history.** Only the latest position is kept, so past routes can't be replayed or audited.
 - **No "go offline" button.** A rider goes offline only by not pinging for 60 s.
 - **Late pings can overwrite newer ones.** The last ping to *arrive* wins; a delayed older ping could briefly move a rider back. Client timestamps are ignored.

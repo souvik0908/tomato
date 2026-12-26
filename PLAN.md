@@ -40,8 +40,16 @@
 - **Rider locations (chosen by user):**
   - `POST /api/riders/:id/location` with `{lat, lng}`; other fields are accepted and ignored. Only that rider may ping (`403` for anyone else, admin included). Returns `200 {rider_id, lat, lng, online: true, last_seen}`.
   - Redis only, no history: a GEO set of positions and a sorted set of last-seen times. Each ping is also published on the Redis channel `rider:<id>:location`, which live tracking (Phase 6) listens to. No database lookup per ping.
-  - Offline after `RIDER_OFFLINE_SECONDS` (60) of silence. The nearest-rider search only counts riders seen within that time, so it's exact without any background job. A cleanup that removes stale riders from Redis also exists; the worker will run it every few seconds from Phase 5.
+  - Offline after `RIDER_OFFLINE_SECONDS` (60) of silence. The nearest-rider search only counts riders seen within that time, so it's exact without any background job. A cleanup that removes stale riders from Redis also exists; the worker runs it every 5 seconds.
   - Eval riders are placed randomly within `EVAL_SPREAD_METERS` of `near` and are online at creation. They go offline after 60s of silence like anyone else.
+- **Dispatch (chosen by user):**
+  - Queue: arq (Redis). The worker runs as its own process (`uv run arq app.worker.WorkerSettings`) or, with `RUN_WORKER_IN_API=true`, inside the API process (for Render's free tier). Either way dispatch never runs inside an HTTP request.
+  - Search around the restaurant: radii from `DISPATCH_RADII_METERS` (default 3 km, then 5 km, then 8 km), nearest online rider first.
+  - A rider is free if `active orders + pending offers < capacity`.
+  - One rider at a time; `OFFER_TIMEOUT_SECONDS` (30) to accept, then the next rider. Riders can also reject (not in the brief), which moves on immediately.
+  - Riders who already had this order in the current round are skipped. When everyone in range has been tried, a new round starts that includes them again.
+  - Nobody free: retried every `DISPATCH_RETRY_SECONDS` (10) until found or cancelled. This is one scheduled job that re-dispatches every READY order with no rider and no pending offer; it also recovers from lost jobs and worker restarts, and expires overdue offers.
+  - Only the rider acts on their offers; admin can also list them.
 - Validation errors return `422` (FastAPI default) with code `VALIDATION_ERROR`.
 
 ## Proposed stack
@@ -147,18 +155,18 @@ tests/              # unit + integration (dispatch races)
 
 ### Phase 4 — Rider locations (M3)
 - [x] `POST /api/riders/:id/location` writes Redis GEO, last-seen and current position
-- [x] Offline after 60s silence: exact filter in the nearest-rider search, plus a cleanup function (scheduled by the worker in Phase 5)
+- [x] Offline after 60s silence: exact filter in the nearest-rider search, plus a cleanup function (run by the worker every 5 s)
 - [x] Publish each ping on the rider's channel `rider:<id>:location` (tracking listens per rider, per user decision)
 - [x] Eval riders placed near `near` and online at creation
 - [x] Tests U4.1–U4.2, I4.1–I4.10; README and OpenAPI docs updated
 
 ### Phase 5 — Dispatch (M4)
-- [ ] arq jobs: `dispatch_order`, `offer_timeout` (deferred 30s), `presence_sweep` (cron)
-- [ ] Nearest-available-rider selection within a radius (with expanding radius as fallback)
-- [ ] Offer creation + 30s expiry, then move to the next rider
-- [ ] `GET /api/riders/:id/offers`
-- [ ] `POST /api/riders/:id/offers/:offerId/accept` (transactional, race-safe)
-- [ ] Load decrement on deliver/cancel
+- [x] arq jobs: `dispatch_order`, `expire_offer` (deferred 30s); cron: re-dispatch waiting orders (every 10s), remove offline riders (every 5s)
+- [x] Nearest-available-rider selection within a radius (with expanding radius as fallback)
+- [x] Offer creation + 30s expiry, then move to the next rider
+- [x] `GET /api/riders/:id/offers`
+- [x] `POST /api/riders/:id/offers/:offerId/accept` (transactional, race-safe), plus `/reject`
+- [x] Load decrement on deliver/cancel
 
 ### Phase 6 — Live tracking (M5)
 - [ ] `GET /api/orders/:id/track` SSE (auth via header or `?token=`)

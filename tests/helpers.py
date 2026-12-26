@@ -1,16 +1,30 @@
 """Small helpers shared by tests."""
 
 import json
+import random
 import uuid
 
 from sqlalchemy import update
 
+from app.auth.models import Rider
 from app.config import settings
 from app.db import SessionLocal
+from app.geo import METERS_PER_DEGREE_LAT
 from app.orders.models import Order
 from app.payments.signature import signature_header
 
 DELIVERY = {"lat": 22.5800, "lng": 88.3700, "address": "12 Lake Road"}
+
+
+def lonely_spot() -> tuple[float, float]:
+    """A random spot on the map. Redis is shared by all tests in a run, so tests
+    that search for nearby riders use their own spot to avoid seeing others'."""
+    return random.uniform(-60, 60), random.uniform(-179, 179)
+
+
+def north_of(lat: float, lng: float, meters: float) -> tuple[float, float]:
+    """The point `meters` north of (lat, lng)."""
+    return lat + meters / METERS_PER_DEGREE_LAT, lng
 
 
 def unique_email(prefix: str = "user") -> str:
@@ -66,11 +80,17 @@ async def pay(client, order: dict) -> None:
 
 
 async def assign_rider(order_id: str, rider_id: str) -> None:
-    """Sets the order's rider directly, standing in for dispatch (built later)."""
+    """Sets the order's rider directly (and counts it in their load), skipping
+    dispatch, for tests that are about something else."""
     async with SessionLocal() as session:
         await session.execute(
             update(Order)
             .where(Order.id == uuid.UUID(order_id))
             .values(rider_id=uuid.UUID(rider_id))
+        )
+        await session.execute(
+            update(Rider)
+            .where(Rider.id == uuid.UUID(rider_id))
+            .values(active_load=Rider.active_load + 1)
         )
         await session.commit()

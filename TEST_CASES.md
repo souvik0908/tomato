@@ -178,3 +178,40 @@ Redis is shared by all tests in a run, so location tests use a random, far-away 
 | I4.8 | Pings are broadcast | subscribed to `rider:<id>:location` | rider pings | a message with `rider_id`, `lat`, `lng`, `at` arrives | M5 prep |
 | I4.9 | Latest position wins | rider | ping at A, then at B | Redis position is B | M3 |
 | I4.10 | Eval riders are online near `near` | `EVAL_ENABLED=true` | create 5 riders near a random spot | each response rider has `lat`/`lng` within `EVAL_SPREAD_METERS`; all 5 found by the online search around `near` | Eval hook, M3 |
+
+---
+
+## Phase 5 — Dispatch (M4)
+
+Setup for most cases: eval actors near a random spot, every rider placed at an exact distance north of the restaurant, and an order that is paid, accepted and READY. Dispatch jobs are run by calling the job function directly (as the worker would), except in I5.17, which runs a real worker.
+
+### Unit test cases
+
+| ID | Function | Input | Expected | Covers |
+|---|---|---|---|---|
+| U5.1 | `Settings` | `DISPATCH_RETRY_SECONDS` = 7; = 10 | 7 rejected (must divide 60); 10 accepted | Config |
+| U5.2 | `every` | 10; 5 | `{0,10,...,50}`; 12 values | Worker schedule |
+
+### Integration test cases
+
+| ID | Scenario | Setup | Steps | Expected | Covers |
+|---|---|---|---|---|---|
+| I5.1 | READY queues a dispatch | order ACCEPTED | restaurant marks READY | a `dispatch:<order id>` job is queued; no offer exists yet (nothing ran in the request) | M4 (queue-driven) |
+| I5.2 | Nearest free rider gets the offer | riders at 300 m, 1 km, 2.5 km | dispatch | only the 300 m rider has an offer; `GET /offers` shows `offer_id` + `order_id`, `expires_at` ≈ now + 30 s; an `expire:<offer id>` job is queued | M4, contract |
+| I5.3 | Widening radius | one rider at 4 km (outside 3 km) | dispatch | that rider is offered; with the only rider at 9 km, nobody is | M4 |
+| I5.4 | Offline riders skipped | nearest rider silent for 61 s | dispatch | the next rider is offered | M3, M4 |
+| I5.5 | Busy riders skipped | nearest rider (capacity 1) has a pending offer for another order; another test with the nearest at full `active_load` | dispatch | the next rider is offered | M4 (capacity) |
+| I5.6 | Accept and deliver | offer to rider | accept; pick up; deliver | `200 ACCEPTED`; order has `rider_id`; `active_load` 1; offer gone from the list; after delivery `active_load` 0 | M4 |
+| I5.7 | Offer expires | offer to nearest rider | make the offer overdue; accept; run `expire_offer` | `409 OFFER_EXPIRED`; offer `EXPIRED`; next rider offered | M4 (30 s) |
+| I5.8 | Reject | riders A (nearest), B | A rejects; run dispatch | `200 REJECTED`; dispatch queued; B is offered (not A again) | M4 |
+| I5.9 | New round | one rider | rider rejects; dispatch | the same rider gets a new offer in round 2 | M4 |
+| I5.10 | Nobody free, then a rider appears | no rider within 8 km | dispatch; a rider comes online; run `redispatch_waiting_orders`; dispatch | no offer; the order is queued again; the rider is offered | M4 (retry) |
+| I5.11 | Who can see and act | riders A, B, customer, admin | B accepts A's offer via A's path; via B's own path; customer lists A's offers; admin lists them; B lists A's | `403`; `404 OFFER_NOT_FOUND`; `403`; `200`; `403` | M1 (roles) |
+| I5.12 | Answering twice | accepted offer | accept again; reject | `409 OFFER_NOT_PENDING` twice | M4 |
+| I5.13 | Parallel dispatch of one order | 3 free riders | 10 dispatch runs at the same time | exactly one pending offer for the order | M4 (race safety) |
+| I5.14 | Parallel accepts of one offer | offer to rider | 10 accepts at the same time | exactly one `200`; `active_load` 1; order has that rider | M4 (race safety) |
+| I5.15 | Capacity under parallel accepts | capacity-2 rider with 5 pending offers (inserted directly) for 5 READY orders | accept all 5 at the same time | exactly 2 succeed, 3 get `409 RIDER_AT_CAPACITY` (their offers `CANCELLED`); `active_load` 2 | M4 (never over capacity) |
+| I5.16 | Cancelling | (a) order with a pending offer; (b) order assigned to a rider | (a) admin cancels, rider accepts; (b) admin cancels | (a) offer `CANCELLED`, gone from the list, accept `409`; (b) `active_load` back to 0 | M4 |
+| I5.17 | Real worker end to end | rider near the restaurant | mark READY; run a worker in the background | within a few seconds the rider has an offer | M4 (queue) |
+| I5.18 | Lost expiry job | pending offer past `expires_at`, no job ran | `redispatch_waiting_orders` | the offer is `EXPIRED` and the order is queued for dispatch | M4 (recovery) |
+| I5.19 | Unknown ids in Redis | a position in Redis for an id that isn't a rider, nearest to the restaurant | dispatch | the real rider is offered | M4 |

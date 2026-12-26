@@ -135,11 +135,17 @@ def make_actors(client, monkeypatch):
     """Creates actors through the eval hook, like the graders do."""
     monkeypatch.setattr(settings, "eval_enabled", True)
 
-    async def _make(riders: int = 1, restaurants: int = 1, customers: int = 1) -> dict:
+    async def _make(
+        riders: int = 1,
+        restaurants: int = 1,
+        customers: int = 1,
+        near: dict | None = None,
+        rider_capacity: int = 2,
+    ) -> dict:
         response = await client.post(
             "/api/eval/actors",
             json={"riders": riders, "restaurants": restaurants, "customers": customers,
-                  "near": NEAR, "rider_capacity": 2},
+                  "near": near or NEAR, "rider_capacity": rider_capacity},
         )
         assert response.status_code == 200, response.text
         return response.json()

@@ -39,6 +39,18 @@ class Settings(BaseSettings):
     # and isn't offered orders.
     rider_offline_seconds: int
 
+    # Dispatch: search these radii around the restaurant, in order, until a
+    # free rider is found. In .env as a JSON list, e.g. [3000,5000,8000].
+    dispatch_radii_meters: list[int] = Field(min_length=1)
+    # A rider has this long to accept an offer before it moves to the next rider.
+    offer_timeout_seconds: int
+    # How often READY orders still without a rider are dispatched again.
+    # Must divide 60 (it's also the schedule of the job that does it).
+    dispatch_retry_seconds: int
+    # Run the queue worker inside the API process (for hosts without separate
+    # worker services, e.g. Render's free tier) instead of as its own process.
+    run_worker_in_api: bool
+
     # Turns on the POST /api/eval/actors test hook.
     eval_enabled: bool
     # Lifetime of access tokens handed out by the eval hook (longer than normal,
@@ -48,6 +60,13 @@ class Settings(BaseSettings):
     eval_spread_meters: int
     # Most actors of each type (riders, restaurants, customers) one eval request may create.
     eval_max_actors_per_type: int
+
+    @field_validator("dispatch_retry_seconds")
+    @classmethod
+    def divides_a_minute(cls, seconds: int) -> int:
+        if seconds < 1 or 60 % seconds:
+            raise ValueError("must divide 60 (e.g. 5, 10, 15, 30)")
+        return seconds
 
     @field_validator("database_url")
     @classmethod

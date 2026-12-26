@@ -20,6 +20,7 @@ from sqlalchemy.ext.asyncio import create_async_engine
 # Import every models module so its tables are registered on Base.metadata.
 # Add a line here when a new module gets tables.
 import app.auth.models  # noqa: F401
+import app.dispatch.models  # noqa: F401
 import app.menu.models  # noqa: F401
 import app.orders.models  # noqa: F401
 import app.payments.models  # noqa: F401

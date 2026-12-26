@@ -8,6 +8,9 @@ Race safety:
 - Changing status: one conditional UPDATE ("... WHERE status = <current>").
   If two people change the same order at the same moment, only one wins; the
   other gets 409 STATUS_CONFLICT instead of silently overwriting.
+
+Dispatch hooks: READY queues a dispatch job; DELIVERED/CANCELLED free the
+rider's slot; CANCELLED withdraws any pending offer.
 """
 
 import hashlib
@@ -23,12 +26,14 @@ from sqlalchemy.orm import selectinload
 
 from app.auth.models import Restaurant, Role
 from app.auth.security import TokenUser
+from app.dispatch.service import cancel_pending_offers, release_rider
 from app.errors import AppError
 from app.menu.models import MenuItem
 from app.money import round_money
 from app.orders.models import Order, OrderEvent, OrderItem, PaymentStatus
 from app.orders.schemas import MenuItemLine, OrderCreate
 from app.orders.state_machine import OrderStatus, check_transition
+from app.queue import enqueue_dispatch
 
 # ---------- Loading and visibility ----------
 
@@ -213,17 +218,26 @@ async def change_status(
     changes = {"status": target, "updated_at": datetime.now(UTC)}
     if target == OrderStatus.CANCELLED:
         changes["cancel_reason"] = reason
-    updated = await session.scalar(
-        update(Order)
-        .where(Order.id == order_id, Order.status == current)
-        .values(**changes)
-        .returning(Order.id)
-    )
+    updated = (
+        await session.execute(
+            update(Order)
+            .where(Order.id == order_id, Order.status == current)
+            .values(**changes)
+            .returning(Order.id, Order.rider_id)
+        )
+    ).one_or_none()
     if updated is None:
         await session.rollback()
         raise AppError(
             409, "STATUS_CONFLICT", "The order's status changed at the same time. Reload and retry."
         )
+
+    # 4. Keep dispatch in step (same transaction). rider_id comes from the
+    #    UPDATE itself, so a rider assigned a moment ago is seen too.
+    if target == OrderStatus.CANCELLED:
+        await cancel_pending_offers(session, order_id)
+    if target in (OrderStatus.DELIVERED, OrderStatus.CANCELLED) and updated.rider_id:
+        await release_rider(session, updated.rider_id)
 
     session.add(
         OrderEvent(
@@ -236,4 +250,8 @@ async def change_status(
         )
     )
     await session.commit()
+
+    # 5. Food is ready: the worker finds a rider (never inside this request).
+    if target == OrderStatus.READY:
+        await enqueue_dispatch(order_id)
     return await _load_order(session, order_id, fresh=True)

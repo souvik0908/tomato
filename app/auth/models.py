@@ -74,13 +74,21 @@ class Restaurant(Base):
 
 class Rider(Base):
     __tablename__ = "riders"
-    __table_args__ = (CheckConstraint("capacity >= 1", name="riders_capacity_positive"),)
+    __table_args__ = (
+        CheckConstraint("capacity >= 1", name="riders_capacity_positive"),
+        # The database itself refuses to let a rider carry more than their capacity.
+        CheckConstraint(
+            "active_load >= 0 AND active_load <= capacity", name="riders_load_within_capacity"
+        ),
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(
         ForeignKey("users.id", ondelete="CASCADE"), primary_key=True
     )
     # Maximum number of orders the rider can carry at the same time.
     capacity: Mapped[int] = mapped_column(Integer)
+    # Orders currently assigned to the rider and not yet delivered or cancelled.
+    active_load: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
 
     user: Mapped[User] = relationship(back_populates="rider", lazy="raise")
 
