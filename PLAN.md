@@ -17,6 +17,18 @@
   - Tokens: access JWT (15 min) + refresh token (30 days), both configurable in `.env`. Refresh tokens are stored hashed in Postgres, rotated on every refresh, and revoked on logout.
   - IDs are UUIDs.
   - Eval hook: actors are placed randomly within 2 km of `near`. `token` is an access token with its own longer lifetime (`EVAL_TOKEN_MINUTES`, default 24h), and each actor also gets a `refresh_token`.
+- **Orders (chosen by user):**
+  - Real menu: restaurants add, update (name, price, availability) and delete menu items. Anyone logged in can view a restaurant's menu.
+  - Order items can be `{menu_item_id, quantity}` (price from the menu) or `{name, quantity, unit_price}` as a fallback, so unknown clients (graders) still work. Eval restaurants get a seeded menu.
+  - An unavailable menu item, or one from another restaurant, rejects the whole order (`422`, listing the bad items).
+  - Required on create: `restaurant_id`, `items`, `delivery {lat, lng, address}`. `total` is computed by the server.
+  - `total` is a JSON number with 2 decimals (rupees), stored as NUMERIC.
+  - `Idempotency-Key` header is required (`400` if missing), scoped per customer, stored on the order row and kept forever. Same key + same body returns the original order with `201`; same key + different body returns `409 IDEMPOTENCY_KEY_REUSED`.
+  - `POST /api/orders` returns `201`.
+  - Who moves orders forward: restaurant `PLACED→ACCEPTED→READY`; the assigned rider `READY→PICKED_UP→DELIVERED`; admin can make any legal transition.
+  - Cancellation: customer only while `PLACED`; restaurant while `PLACED` or `ACCEPTED`; admin any time before `PICKED_UP`; nobody after pickup.
+  - Visibility: the order's customer, restaurant, assigned rider and admins. Anyone else gets `404`.
+  - `order_events` table records every status change (who, when, why). No list endpoint for now.
 - Validation errors return `422` (FastAPI default) with code `VALIDATION_ERROR`.
 
 ## Proposed stack
@@ -107,10 +119,12 @@ tests/              # unit + integration (dispatch races)
 - [ ] Ownership guards (e.g. a rider can only ping as themself): added with each module that needs them
 
 ### Phase 2 — Orders (M2)
-- [ ] `POST /api/orders` with `Idempotency-Key` (required), computes `total`
-- [ ] State machine module with legal transitions, role permissions and cancellation rules (unit tested)
-- [ ] `POST /api/orders/:id/status` using an atomic conditional update and writing an `order_events` row
-- [ ] `GET /api/orders/:id` returning `id`, `status`, `total`, rider and ETA, with ownership checks
+- [x] Restaurant menus: add, edit, delete, view; eval restaurants get a seeded menu
+- [x] `POST /api/orders` with `Idempotency-Key` (required), computes `total`
+- [x] State machine module with legal transitions, role permissions and cancellation rules (unit tested)
+- [x] `POST /api/orders/:id/status` using an atomic conditional update and writing an `order_events` row
+- [x] `GET /api/orders/:id` returning `id`, `status`, `total` and rider, with ownership checks (ETA is added in Phase 6)
+- [x] Tests U2.1–U2.7, I2.1–I2.17; README and OpenAPI docs updated
 
 ### Phase 3 — Payments (M6)
 - [ ] `POST /api/payments/webhook`: raw-body capture, signature check, timestamp tolerance

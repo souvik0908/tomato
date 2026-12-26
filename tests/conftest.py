@@ -49,8 +49,9 @@ switch_to_test_databases()
 
 from sqlalchemy import text  # noqa: E402
 
+from app.auth.service import ensure_admin_exists  # noqa: E402
 from app.config import settings  # noqa: E402
-from app.db import Base, engine  # noqa: E402
+from app.db import Base, SessionLocal, engine  # noqa: E402
 from app.main import app  # noqa: E402
 from app.redis_client import redis  # noqa: E402
 from tests.helpers import unique_email  # noqa: E402
@@ -124,3 +125,35 @@ def register(client):
         return {**response.json(), "password": body["password"]}
 
     return _register
+
+
+NEAR = {"lat": 22.5726, "lng": 88.3639}
+
+
+@pytest.fixture
+def make_actors(client, monkeypatch):
+    """Creates actors through the eval hook, like the graders do."""
+    monkeypatch.setattr(settings, "eval_enabled", True)
+
+    async def _make(riders: int = 1, restaurants: int = 1, customers: int = 1) -> dict:
+        response = await client.post(
+            "/api/eval/actors",
+            json={"riders": riders, "restaurants": restaurants, "customers": customers,
+                  "near": NEAR, "rider_capacity": 2},
+        )
+        assert response.status_code == 200, response.text
+        return response.json()
+
+    return _make
+
+
+@pytest.fixture
+async def admin_token(client):
+    """Access token for the admin account (created the same way as at startup)."""
+    async with SessionLocal() as session:
+        await ensure_admin_exists(session)
+    response = await client.post(
+        "/api/auth/login",
+        json={"email": settings.admin_email, "password": settings.admin_password},
+    )
+    return response.json()["access_token"]

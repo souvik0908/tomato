@@ -11,11 +11,15 @@ Two differences from normal registration, both for speed and convenience:
   actors use the returned tokens instead of logging in.
 - Access tokens use EVAL_TOKEN_MINUTES instead of the normal lifetime, so long
   test runs don't hit expired tokens.
+
+Every eval restaurant also gets a small seeded menu (built with the same menu
+service as POST /api/restaurants/me/menu), so orders can use menu items.
 """
 
 import random
 import secrets
 import uuid
+from decimal import Decimal
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -23,8 +27,23 @@ from app.auth.schemas import CustomerRegister, RestaurantRegister, RiderRegister
 from app.auth.security import hash_password
 from app.auth.service import build_account, issue_tokens
 from app.config import settings
-from app.eval.schemas import EvalActor, EvalActorsRequest, EvalActorsResponse, EvalRider
+from app.eval.schemas import (
+    EvalActor,
+    EvalActorsRequest,
+    EvalActorsResponse,
+    EvalMenuItem,
+    EvalRestaurant,
+    EvalRider,
+)
 from app.geo import random_point_near
+from app.menu.schemas import MenuItemCreate
+from app.menu.service import build_menu_item
+
+SEED_MENU = [
+    MenuItemCreate(name="Chicken Biryani", price=Decimal("250.00")),
+    MenuItemCreate(name="Paneer Roll", price=Decimal("120.00")),
+    MenuItemCreate(name="Mango Lassi", price=Decimal("60.00")),
+]
 
 
 def eval_email(role: str) -> str:
@@ -78,8 +97,11 @@ async def create_eval_actors(session: AsyncSession, req: EvalActorsRequest) -> E
     ]
 
     session.add_all(restaurants + riders + customers)
-    # Insert the users now, before the refresh tokens that point at them.
+    # Insert the users now, before the rows that point at them (tokens, menu items).
     await session.flush()
+
+    menus = {r.id: [build_menu_item(r.id, dish) for dish in SEED_MENU] for r in restaurants}
+    session.add_all([item for items in menus.values() for item in items])
 
     def tokens_for(user) -> dict:
         tokens = issue_tokens(session, user, access_minutes=settings.eval_token_minutes)
@@ -87,7 +109,13 @@ async def create_eval_actors(session: AsyncSession, req: EvalActorsRequest) -> E
 
     response = EvalActorsResponse(
         riders=[EvalRider(**tokens_for(r), capacity=r.rider.capacity) for r in riders],
-        restaurants=[EvalActor(**tokens_for(r)) for r in restaurants],
+        restaurants=[
+            EvalRestaurant(
+                **tokens_for(r),
+                menu=[EvalMenuItem(id=i.id, name=i.name, price=i.price) for i in menus[r.id]],
+            )
+            for r in restaurants
+        ],
         customers=[EvalActor(**tokens_for(c)) for c in customers],
     )
     # Everything is saved in one transaction: either all actors exist or none.

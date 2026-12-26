@@ -2,7 +2,8 @@
 Request/response shapes for the eval test hook.
 
 The field names here are fixed by the graders' automated tests; do not rename them.
-`refresh_token` is an extra field we add on top of the required ones.
+`refresh_token` (everyone) and `menu` (restaurants) are extra fields we add on
+top of the required ones.
 """
 
 import uuid
@@ -11,6 +12,7 @@ from pydantic import BaseModel, Field
 
 from app.auth.schemas import Longitude
 from app.config import settings
+from app.money import Money
 
 MAX_ACTORS = settings.eval_max_actors_per_type
 
@@ -51,7 +53,17 @@ class EvalRider(EvalActor):
     capacity: int
 
 
+class EvalMenuItem(BaseModel):
+    id: uuid.UUID
+    name: str
+    price: Money
+
+
+class EvalRestaurant(EvalActor):
+    menu: list[EvalMenuItem] = Field(description="Menu seeded for this restaurant")
+
+
 class EvalActorsResponse(BaseModel):
     riders: list[EvalRider]
-    restaurants: list[EvalActor]
+    restaurants: list[EvalRestaurant]
     customers: list[EvalActor]

@@ -74,3 +74,43 @@ Tests always run on separate test databases (`TEST_DATABASE_URL`, `TEST_REDIS_UR
 | I1.14 | Eval refresh token works | `EVAL_ENABLED=true` | use an eval actor's `refresh_token` on `/api/auth/refresh` | `200` with new tokens | Eval hook |
 | I1.15 | Login timing doesn't reveal emails | none | login with an unknown email (password check spied on) | `401 INVALID_CREDENTIALS`, and a full (dummy) password check still ran with the given password | M1 (security) |
 | I1.16 | Admin email taken by a non-admin | a customer registered with some email | set `ADMIN_EMAIL` to that email, run `ensure_admin_exists` | raises an error naming the conflict (startup fails) | M1 |
+
+---
+
+## Phase 2 — Menu and orders (M2)
+
+Setup for most integration cases: actors from the eval hook (customer, restaurant with its seeded menu, rider) and an admin token. "Assign rider" means setting `orders.rider_id` directly in the database, standing in for dispatch (built later).
+
+### Unit test cases
+
+| ID | Function | Input | Expected | Covers |
+|---|---|---|---|---|
+| U2.1 | `check_transition` | every legal (from, to) pair with each role allowed for it | no error | M2 |
+| U2.2 | `check_transition` | illegal pairs: PLACED→READY, PLACED→DELIVERED, READY→ACCEPTED, PICKED_UP→CANCELLED, DELIVERED→CANCELLED, CANCELLED→PLACED, PLACED→PLACED | `409 INVALID_TRANSITION` with `allowed_next` | M2 |
+| U2.3 | `check_transition` | legal pair, wrong role: customer PLACED→ACCEPTED; customer ACCEPTED→CANCELLED; restaurant READY→CANCELLED; restaurant READY→PICKED_UP; rider PLACED→ACCEPTED | `403 FORBIDDEN` with `allowed_roles` | M2 (cancellation rules) |
+| U2.4 | `hash_request` | same order with different JSON key order; same order with a different quantity | same hash; different hash | M2 (idempotency) |
+| U2.5 | `can_see` | admin; the order's customer/restaurant/assigned rider; another customer/restaurant; an unassigned rider | `True` for the first four; `False` for the rest | M2 |
+| U2.6 | `order_out` JSON | order with items 2 × 250.00 and 1 × 30.50 | `total` is the JSON number `530.5`; `line_total`s are `500.0` and `30.5` | Contract |
+| U2.7 | `OrderCreate` validation | empty `items`; `quantity` 0 or 51; `unit_price` 0; `unit_price` 1.005; missing `delivery`; an item with both `menu_item_id` and `name` | each is `422 VALIDATION_ERROR` | M1 (validation) |
+
+### Integration test cases
+
+| ID | Scenario | Setup | Steps | Expected | Covers |
+|---|---|---|---|---|---|
+| I2.1 | Order from menu items | eval actors | customer orders 2 × Biryani (250) + 1 × Lassi (60) by `menu_item_id` | `201`; status `PLACED`; `total = 560.0`; item names/prices from the menu; one `order_events` row (→PLACED) | M2, contract |
+| I2.2 | Free-form and mixed items | eval actors | order 1 menu item + 1 free-form `{name, quantity: 2, unit_price: 30.5}` | `201`; `total = 250 + 61 = 311.0`; free-form item has `menu_item_id: null` | M2 |
+| I2.3 | Idempotent replay | eval actors | POST the same body twice with the same key | both `201` with the same order id; second has `Idempotent-Replayed: true`; one order row | M2 (idempotency) |
+| I2.4 | Key reused for a different body | order created with key K | POST a different body with key K | `409 IDEMPOTENCY_KEY_REUSED` with the original `order_id` | M2 |
+| I2.5 | Keys are per customer | two customers | both use the same key | two different orders | M2 |
+| I2.6 | Concurrent retries | eval actors | 10 identical POSTs with the same key at the same time | all `201` with the same order id; exactly one order row | M2 (race safety) |
+| I2.7 | Missing key | eval actors | POST without `Idempotency-Key`; with an empty one | `400 IDEMPOTENCY_KEY_REQUIRED` | M2 |
+| I2.8 | Only customers order | eval actors | restaurant and rider try to POST an order | `403 FORBIDDEN` | M1 (roles) |
+| I2.9 | Bad restaurant or items | eval actors, 2 restaurants | unknown `restaurant_id`; a menu item of restaurant B in an order for A; an item switched off | `404 RESTAURANT_NOT_FOUND`; `422 ITEM_NOT_IN_RESTAURANT`; `422 ITEM_UNAVAILABLE` (details list the ids); no order rows created | M2 |
+| I2.10 | Who can view an order | order placed | GET as its customer, its restaurant, admin, assigned rider; as another customer, another restaurant, an unassigned rider | `200` for the first four; `404 ORDER_NOT_FOUND` for the rest | M2 |
+| I2.11 | Full lifecycle | order placed, rider assigned after READY | restaurant → ACCEPTED → READY; rider → PICKED_UP → DELIVERED | each step `200` with the new status; 5 events in order (→PLACED, PLACED→ACCEPTED, ACCEPTED→READY, READY→PICKED_UP, PICKED_UP→DELIVERED) with the right actor | M2 |
+| I2.12 | Cancellation rules | orders in various states | customer cancels PLACED (with reason); customer cancels ACCEPTED; restaurant cancels ACCEPTED; admin cancels READY; admin cancels PICKED_UP | `200` + `cancel_reason` stored; `403`; `200`; `200`; `409 INVALID_TRANSITION` | M2 |
+| I2.13 | Illegal transitions | order placed | restaurant PLACED→READY; any change on a DELIVERED or CANCELLED order | `409 INVALID_TRANSITION` | M2 |
+| I2.14 | Concurrent status change | order placed | restaurant sends PLACED→ACCEPTED twice at the same time | exactly one `200`, the other `409`; exactly one PLACED→ACCEPTED event | M2 (race safety) |
+| I2.15 | Menu management | restaurant | add item; view menu; update price + switch off; delete; another restaurant updates it; customer adds an item | `201`; listed; updated; `204` then gone; `404 MENU_ITEM_NOT_FOUND`; `403` | Menu |
+| I2.16 | Past orders keep their price | order with a menu item | restaurant changes the price, then deletes the item | the old order still shows the original name and price | Menu |
+| I2.17 | Eval restaurants have a menu | `EVAL_ENABLED=true` | create 1 restaurant via the eval hook | response has `menu` with 3 items; `GET /api/restaurants/{id}/menu` lists the same 3 | Eval hook |

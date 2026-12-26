@@ -4,7 +4,7 @@ Backend for a food delivery service handling about 50,000 orders a day in one ci
 
 The full brief is in [`REQUIREMENTS.md`](REQUIREMENTS.md), and the build plan and checklist are in [`PLAN.md`](PLAN.md).
 
-> **Status:** Phase 0 (setup) and Phase 1 (auth, roles, eval hook) are done. The other features are added module by module; see [Feature status](#feature-status).
+> **Status:** Phase 0 (setup), Phase 1 (auth, roles, eval hook) and Phase 2 (menus, orders, state machine) are done. The other features are added module by module; see [Feature status](#feature-status).
 
 ---
 
@@ -15,7 +15,8 @@ The full brief is in [`REQUIREMENTS.md`](REQUIREMENTS.md), and the build plan an
 | Project setup, error format, `/docs`, health check | — | Done |
 | Auth: register, login, refresh, logout, roles (JWT), validation | M1 | Done |
 | Eval test hook `POST /api/eval/actors` | Test hook | Done |
-| Order state machine, idempotent creation | M2 | Not started |
+| Restaurant menus (add, edit, delete, view) | — | Done |
+| Order state machine, idempotent creation | M2 | Done (payment gate comes with M6) |
 | Payment webhook (signed, idempotent) | M6 | Not started |
 | Rider location pings, offline after 60s | M3 | Not started |
 | Queue-driven dispatch, 30s offers, race safety | M4 | Not started |
@@ -173,14 +174,82 @@ Response (`200`):
 ```json
 {
   "riders":      [{ "id": "...", "token": "eyJ...", "refresh_token": "...", "capacity": 2 }],
-  "restaurants": [{ "id": "...", "token": "eyJ...", "refresh_token": "..." }],
+  "restaurants": [{ "id": "...", "token": "eyJ...", "refresh_token": "...",
+                    "menu": [{ "id": "...", "name": "Chicken Biryani", "price": 250.0 }, "..."] }],
   "customers":   [{ "id": "...", "token": "eyJ...", "refresh_token": "..." }]
 }
 ```
 - Actors are real accounts, created through the same code as `/api/auth/register`.
+- Each restaurant gets a ready-made menu (Chicken Biryani 250, Paneer Roll 120, Mango Lassi 60), so tests can order straight away.
 - `token` is an access token valid for `EVAL_TOKEN_MINUTES` (24 hours by default), so long test runs don't hit expiry.
 - Restaurants are placed randomly within `EVAL_SPREAD_METERS` (2 km by default) of `near`.
 - At most `EVAL_MAX_ACTORS_PER_TYPE` (200 by default) of each type per request.
+
+### Menus
+Restaurants manage their own menu; anyone logged in can view a restaurant's menu.
+```bash
+# Restaurant adds an item (price: > 0, at most 2 decimals)
+curl -X POST http://localhost:8010/api/restaurants/me/menu -H "Authorization: Bearer <restaurant_token>" \
+  -H "Content-Type: application/json" -d '{"name":"Masala Dosa","price":90}'
+
+# Change price or switch it off (only the fields you send change)
+curl -X PATCH http://localhost:8010/api/restaurants/me/menu/<item_id> -H "Authorization: Bearer <restaurant_token>" \
+  -H "Content-Type: application/json" -d '{"is_available":false}'
+
+curl -X DELETE http://localhost:8010/api/restaurants/me/menu/<item_id> -H "Authorization: Bearer <restaurant_token>"
+
+# Anyone logged in: view a menu (includes switched-off items, with is_available=false)
+curl http://localhost:8010/api/restaurants/<restaurant_id>/menu -H "Authorization: Bearer <token>"
+```
+Orders copy each item's name and price, so editing or deleting a menu item never changes past orders.
+
+### Orders
+**Place an order** (customers only). The `Idempotency-Key` header is required: use a new random value for each new order, and **the same value when retrying**, so a retry never creates a second order.
+```bash
+curl -X POST http://localhost:8010/api/orders -H "Authorization: Bearer <customer_token>" \
+  -H "Idempotency-Key: 6f1c2a90-..." -H "Content-Type: application/json" -d '{
+    "restaurant_id": "<restaurant_id>",
+    "items": [
+      {"menu_item_id": "<menu_item_id>", "quantity": 2},
+      {"name": "Extra raita", "quantity": 1, "unit_price": 30}
+    ],
+    "delivery": {"lat": 22.58, "lng": 88.37, "address": "12 Lake Road"}
+  }'
+```
+- Each item is either a menu item (`menu_item_id` + `quantity`, priced from the menu) or free-form (`name` + `quantity` + `unit_price`). Both kinds can be mixed. 1 to 50 lines, quantity 1 to 50.
+- `total` is calculated by the server and returned as a plain number (e.g. `560.0`).
+- Retry with the same key and same body: `201` with the **same** order and header `Idempotent-Replayed: true`. Same key with a different body: `409 IDEMPOTENCY_KEY_REUSED`. Keys are per customer.
+
+Response (`201`), also returned by `GET /api/orders/{id}`:
+```json
+{
+  "id": "...", "status": "PLACED", "total": 530.0,
+  "customer_id": "...", "restaurant_id": "...", "rider_id": null,
+  "items": [{ "menu_item_id": "...", "name": "Chicken Biryani", "unit_price": 250.0, "quantity": 2, "line_total": 500.0 },
+            { "menu_item_id": null, "name": "Extra raita", "unit_price": 30.0, "quantity": 1, "line_total": 30.0 }],
+  "delivery": { "lat": 22.58, "lng": 88.37, "address": "12 Lake Road" },
+  "cancel_reason": null, "created_at": "...", "updated_at": "..."
+}
+```
+
+**View an order:** `GET /api/orders/{id}`. Visible to its customer, its restaurant, its assigned rider and admins. Everyone else gets `404` (so order ids can't be probed).
+
+**Change status:** `POST /api/orders/{id}/status` with `{"status": "...", "reason": "optional, max 500 chars"}`.
+```
+PLACED ──► ACCEPTED ──► READY ──► PICKED_UP ──► DELIVERED
+   │           │          │
+   └───────────┴──────────┴──► CANCELLED
+```
+| Change | Who may do it |
+|---|---|
+| PLACED → ACCEPTED, ACCEPTED → READY | the order's restaurant, admin |
+| READY → PICKED_UP, PICKED_UP → DELIVERED | the order's assigned rider, admin |
+| PLACED → CANCELLED | customer, restaurant, admin |
+| ACCEPTED → CANCELLED | restaurant, admin |
+| READY → CANCELLED | admin |
+| anything after PICKED_UP, or from DELIVERED/CANCELLED | nobody |
+
+If two requests change the same order at the same moment, exactly one wins; the other gets `409`. Every change is recorded in the `order_events` table (who, from, to, reason, when).
 
 ### Error format
 Every error, from any endpoint, has the same shape:
@@ -196,6 +265,7 @@ Every error, from any endpoint, has the same shape:
 
 | Status | Code | When |
 |---|---|---|
+| 400 | `IDEMPOTENCY_KEY_REQUIRED` | `POST /api/orders` without an `Idempotency-Key` header |
 | 401 | `AUTH_REQUIRED` | No `Authorization` header on a protected endpoint |
 | 401 | `TOKEN_INVALID` | Access token is malformed or has a bad signature |
 | 401 | `TOKEN_EXPIRED` | Access token has expired (use `/api/auth/refresh`) |
@@ -204,9 +274,17 @@ Every error, from any endpoint, has the same shape:
 | 403 | `FORBIDDEN` | Your role isn't allowed to do this |
 | 404 | `NOT_FOUND` | Unknown route (or eval hook disabled) |
 | 404 | `USER_NOT_FOUND` | The account behind a token no longer exists |
+| 404 | `RESTAURANT_NOT_FOUND` | Unknown restaurant id |
+| 404 | `MENU_ITEM_NOT_FOUND` | Menu item doesn't exist or belongs to another restaurant |
+| 404 | `ORDER_NOT_FOUND` | Order doesn't exist or you may not see it |
 | 405 | `METHOD_NOT_ALLOWED` | Wrong HTTP method for a route |
 | 409 | `EMAIL_TAKEN` | An account with this email already exists |
+| 409 | `IDEMPOTENCY_KEY_REUSED` | This `Idempotency-Key` was already used for a different order (`details.order_id`) |
+| 409 | `INVALID_TRANSITION` | The status change isn't allowed from the current status (`details.allowed_next`) |
+| 409 | `STATUS_CONFLICT` | Someone else changed the order at the same moment; fetch it and retry |
 | 422 | `VALIDATION_ERROR` | Request body, query or path is invalid (`details.errors` lists each field) |
+| 422 | `ITEM_NOT_IN_RESTAURANT` | A `menu_item_id` isn't on this restaurant's menu (`details.not_in_restaurant`) |
+| 422 | `ITEM_UNAVAILABLE` | A menu item is switched off (`details.unavailable`) |
 | 500 | `INTERNAL_ERROR` | Unexpected server error (internal details are never exposed) |
 | 503 | `SERVICE_UNAVAILABLE` | Health check: Postgres or Redis unreachable |
 
@@ -218,6 +296,13 @@ Every error, from any endpoint, has the same shape:
 | POST | `/api/auth/refresh` | Public (refresh token) | Get a new access + refresh token |
 | POST | `/api/auth/logout` | Public (refresh token) | Revoke a refresh token |
 | GET | `/api/auth/me` | Any role | The logged-in account |
+| POST | `/api/restaurants/me/menu` | Restaurant | Add a menu item |
+| PATCH | `/api/restaurants/me/menu/{item_id}` | Restaurant | Edit own menu item |
+| DELETE | `/api/restaurants/me/menu/{item_id}` | Restaurant | Delete own menu item |
+| GET | `/api/restaurants/{restaurant_id}/menu` | Any role | View a restaurant's menu |
+| POST | `/api/orders` | Customer | Place an order (`Idempotency-Key` header required) |
+| GET | `/api/orders/{order_id}` | Order's customer/restaurant/rider, admin | View an order |
+| POST | `/api/orders/{order_id}/status` | Depends on the change (see table above) | Move an order to a new status |
 | POST | `/api/eval/actors` | Public, test-only | Create test actors (needs `EVAL_ENABLED=true`) |
 | GET | `/health` | Public | Checks Postgres and Redis |
 | GET | `/docs` | Public | OpenAPI docs |
@@ -236,6 +321,7 @@ app/
   db.py            Postgres connection pool, per-request sessions (SessionDep)
   redis_client.py  Shared Redis client
   geo.py           Distance and random-point helpers
+  money.py         Money type: exact decimals inside, plain JSON numbers outside
   auth/
     models.py        users, restaurants, riders, refresh_tokens tables
     schemas.py       Request/response shapes (register per role, tokens, user)
@@ -247,6 +333,17 @@ app/
     schemas.py       Exact request/response contract of the test hook
     service.py       Builds actors through the auth service
     router.py        POST /api/eval/actors
+  menu/
+    models.py        menu_items table
+    schemas.py       Menu item create/update/response shapes
+    service.py       Add, edit, delete, list menu items
+    router.py        /api/restaurants/* menu endpoints
+  orders/
+    state_machine.py Statuses, allowed changes and who may make them (pure logic)
+    models.py        orders, order_items, order_events tables
+    schemas.py       Order request/response shapes
+    service.py       Create (idempotent), view, change status (race-safe)
+    router.py        /api/orders/* endpoints
 migrations/        Alembic database migrations
 tests/             Unit and integration tests (cases listed in TEST_CASES.md)
 ```
@@ -256,10 +353,19 @@ tests/             Unit and integration tests (cases listed in TEST_CASES.md)
 2. **Every protected request**: `CurrentUser` reads the user id and role from the access token alone, with no database query, so auth stays fast under load. `require_roles(...)` then checks the role.
 3. **Refresh**: one conditional `UPDATE ... WHERE not revoked AND not expired` marks the old refresh token used and returns its owner. If the same token is sent twice at the same moment, only one request wins.
 
+### How orders work
+1. **Create**: the service first looks for an order with this customer's `Idempotency-Key`. If found, it compares a SHA-256 fingerprint of the request body: same body returns the saved order, different body is `409`. Otherwise it prices the items from the menu, inserts the order and its items, and records a `PLACED` event in one transaction. A unique constraint on (customer, key) means two identical requests arriving together still create one order: the loser's insert fails, it rolls back and returns the winner's order.
+2. **Change status**: `state_machine.check_transition` checks that the change is legal and the caller's role may make it. Then one conditional `UPDATE orders SET status = new WHERE id = ... AND status = current` applies it. If another request changed the order in between, zero rows match and the caller gets `409 STATUS_CONFLICT`, so two changes can never both win. The event row is written in the same transaction.
+3. **Money** is stored as `NUMERIC(12,2)` and handled as `Decimal` in code (no float rounding errors), then sent as a plain JSON number.
+
 ### Data model
 - `users`: every account (email unique and stored lowercase, Argon2 password hash, role, name, phone).
 - `restaurants` / `riders`: extra details for those roles. They share the user's id, so a restaurant's id **is** its user id.
 - `refresh_tokens`: hashed refresh tokens with expiry and revocation time.
+- `menu_items`: a restaurant's dishes (name, price, available or not).
+- `orders`: customer, restaurant, rider (empty until dispatch), status, total, delivery location and address, idempotency key + body fingerprint (unique per customer), cancel reason. Indexed by customer, restaurant, rider and status.
+- `order_items`: copies of name, unit price and quantity at order time (plus a link to the menu item, cleared if it's deleted).
+- `order_events`: history of every status change (from, to, who, role, reason, when).
 
 ---
 
@@ -274,7 +380,17 @@ Test cases are documented in [`TEST_CASES.md`](TEST_CASES.md) with IDs (e.g. `U1
 Current known limitations (updated as modules are built):
 
 **Not built yet**
-- Orders, payments, rider locations, dispatch, tracking and AI support (see [Feature status](#feature-status)).
+- Payments, rider locations, dispatch, tracking and AI support (see [Feature status](#feature-status)).
+
+**Orders and menus**
+- **Restaurants can accept unpaid orders for now.** The "accept only after payment" rule (M6) comes with the payment module.
+- **Riders can't be assigned yet.** `rider_id` is set by dispatch (built later), so until then only an admin can move an order past `READY`.
+- **Free-form items use the client's price.** Items sent with `name` + `unit_price` (allowed for compatibility with the graders' tests) are not checked against any menu. Real clients should order by `menu_item_id`.
+- **Delivery location is required.** An order without `delivery {lat, lng, address}` is rejected with `422`. If the graders send orders without it, their requests will fail (a known risk, chosen on purpose).
+- **No order list endpoints** (e.g. "my orders", a restaurant's queue) and no endpoint to read an order's status history; only `GET /api/orders/{id}`.
+- **Menus aren't paginated.** A restaurant's whole menu is returned at once (fine for normal menu sizes).
+- **No taxes, delivery fees, discounts or currency field.** `total` is simply the sum of item prices.
+- **Idempotency keys never expire.** A key can't be reused by the same customer, even much later.
 - **Deployment is not set up yet.** It will target Render; on the free tier there are no background workers and web services sleep after about 15 minutes idle (details in `PLAN.md`).
 
 **Auth**
