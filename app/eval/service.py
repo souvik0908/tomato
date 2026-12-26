@@ -14,8 +14,14 @@ Two differences from normal registration, both for speed and convenience:
 
 Every eval restaurant also gets a small seeded menu (built with the same menu
 service as POST /api/restaurants/me/menu), so orders can use menu items.
+
+Every eval rider is placed near `near` and recorded as if they had just sent
+a location ping (same rider location service), so they are online and can be
+offered orders straight away. Like any rider, they go offline after
+RIDER_OFFLINE_SECONDS without a ping.
 """
 
+import asyncio
 import random
 import secrets
 import uuid
@@ -35,15 +41,22 @@ from app.eval.schemas import (
     EvalRestaurant,
     EvalRider,
 )
-from app.geo import random_point_near
+from app.geo import MAX_GEO_LAT, random_point_near
 from app.menu.schemas import MenuItemCreate
 from app.menu.service import build_menu_item
+from app.riders.service import record_ping
 
 SEED_MENU = [
     MenuItemCreate(name="Chicken Biryani", price=Decimal("250.00")),
     MenuItemCreate(name="Paneer Roll", price=Decimal("120.00")),
     MenuItemCreate(name="Mango Lassi", price=Decimal("60.00")),
 ]
+
+
+def _spot_near(lat: float, lng: float) -> tuple[float, float]:
+    """A random point near (lat, lng), kept inside the latitudes Redis GEO can store."""
+    spot_lat, spot_lng = random_point_near(lat, lng, settings.eval_spread_meters)
+    return max(-MAX_GEO_LAT, min(MAX_GEO_LAT, spot_lat)), spot_lng
 
 
 def eval_email(role: str) -> str:
@@ -107,8 +120,18 @@ async def create_eval_actors(session: AsyncSession, req: EvalActorsRequest) -> E
         tokens = issue_tokens(session, user, access_minutes=settings.eval_token_minutes)
         return {"id": user.id, "token": tokens.access_token, "refresh_token": tokens.refresh_token}
 
+    rider_spots = {r.id: _spot_near(req.near.lat, req.near.lng) for r in riders}
+
     response = EvalActorsResponse(
-        riders=[EvalRider(**tokens_for(r), capacity=r.rider.capacity) for r in riders],
+        riders=[
+            EvalRider(
+                **tokens_for(r),
+                capacity=r.rider.capacity,
+                lat=rider_spots[r.id][0],
+                lng=rider_spots[r.id][1],
+            )
+            for r in riders
+        ],
         restaurants=[
             EvalRestaurant(
                 **tokens_for(r),
@@ -120,4 +143,9 @@ async def create_eval_actors(session: AsyncSession, req: EvalActorsRequest) -> E
     )
     # Everything is saved in one transaction: either all actors exist or none.
     await session.commit()
+
+    # Only after the riders exist: put them on the map, online.
+    await asyncio.gather(
+        *(record_ping(rider_id, lat, lng) for rider_id, (lat, lng) in rider_spots.items())
+    )
     return response

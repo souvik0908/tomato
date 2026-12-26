@@ -35,6 +35,10 @@ class Settings(BaseSettings):
     # way) is rejected, so a captured request can't be replayed later.
     webhook_tolerance_seconds: int
 
+    # A rider who hasn't sent a location ping for this many seconds is offline
+    # and isn't offered orders.
+    rider_offline_seconds: int
+
     # Turns on the POST /api/eval/actors test hook.
     eval_enabled: bool
     # Lifetime of access tokens handed out by the eval hook (longer than normal,

@@ -37,6 +37,11 @@
   - Other event types (e.g. `payment.failed`): signature checked, event stored, `200`, nothing changes.
   - Payment for an order that is already paid (different event id) or cancelled: event stored, `200`, order unchanged. Refunds are out of scope.
   - Orders get `payment_status` (`UNPAID`/`PAID`), shown in the order JSON. `PLACED→ACCEPTED` needs `PAID` for everyone, admin included (`409 PAYMENT_REQUIRED`).
+- **Rider locations (chosen by user):**
+  - `POST /api/riders/:id/location` with `{lat, lng}`; other fields are accepted and ignored. Only that rider may ping (`403` for anyone else, admin included). Returns `200 {rider_id, lat, lng, online: true, last_seen}`.
+  - Redis only, no history: a GEO set of positions and a sorted set of last-seen times. Each ping is also published on the Redis channel `rider:<id>:location`, which live tracking (Phase 6) listens to. No database lookup per ping.
+  - Offline after `RIDER_OFFLINE_SECONDS` (60) of silence. The nearest-rider search only counts riders seen within that time, so it's exact without any background job. A cleanup that removes stale riders from Redis also exists; the worker will run it every few seconds from Phase 5.
+  - Eval riders are placed randomly within `EVAL_SPREAD_METERS` of `near` and are online at creation. They go offline after 60s of silence like anyone else.
 - Validation errors return `422` (FastAPI default) with code `VALIDATION_ERROR`.
 
 ## Proposed stack
@@ -141,9 +146,11 @@ tests/              # unit + integration (dispatch races)
 - [x] Tests U3.1–U3.5, I3.1–I3.13; README and OpenAPI docs updated
 
 ### Phase 4 — Rider locations (M3)
-- [ ] `POST /api/riders/:id/location` writes Redis GEO, last-seen and current position
-- [ ] Offline sweeper (60s silence)
-- [ ] Publish location to the rider's active orders' channels
+- [x] `POST /api/riders/:id/location` writes Redis GEO, last-seen and current position
+- [x] Offline after 60s silence: exact filter in the nearest-rider search, plus a cleanup function (scheduled by the worker in Phase 5)
+- [x] Publish each ping on the rider's channel `rider:<id>:location` (tracking listens per rider, per user decision)
+- [x] Eval riders placed near `near` and online at creation
+- [x] Tests U4.1–U4.2, I4.1–I4.10; README and OpenAPI docs updated
 
 ### Phase 5 — Dispatch (M4)
 - [ ] arq jobs: `dispatch_order`, `offer_timeout` (deferred 30s), `presence_sweep` (cron)

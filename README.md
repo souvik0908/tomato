@@ -4,7 +4,7 @@ Backend for a food delivery service handling about 50,000 orders a day in one ci
 
 The full brief is in [`REQUIREMENTS.md`](REQUIREMENTS.md), and the build plan and checklist are in [`PLAN.md`](PLAN.md).
 
-> **Status:** Phase 0 (setup), Phase 1 (auth, roles, eval hook), Phase 2 (menus, orders, state machine) and Phase 3 (payment webhook) are done. The other features are added module by module; see [Feature status](#feature-status).
+> **Status:** Phase 0 (setup), Phase 1 (auth, roles, eval hook), Phase 2 (menus, orders, state machine), Phase 3 (payment webhook) and Phase 4 (rider locations) are done. The other features are added module by module; see [Feature status](#feature-status).
 
 ---
 
@@ -18,7 +18,7 @@ The full brief is in [`REQUIREMENTS.md`](REQUIREMENTS.md), and the build plan an
 | Restaurant menus (add, edit, delete, view) | — | Done |
 | Order state machine, idempotent creation | M2 | Done |
 | Payment webhook (signed, idempotent), accept only after payment | M6 | Done |
-| Rider location pings, offline after 60s | M3 | Not started |
+| Rider location pings, offline after 60s | M3 | Done (the periodic cleanup is scheduled once the worker exists, in Phase 5) |
 | Queue-driven dispatch, 30s offers, race safety | M4 | Not started |
 | Live tracking over SSE with ETA | M5 | Not started |
 | AI support + delay classification | M7 | Not started |
@@ -68,6 +68,7 @@ Every setting is required. The app refuses to start and names any missing variab
 | `ADMIN_PASSWORD` | Password of that admin account | a strong password |
 | `WEBHOOK_SECRET` | Secret for verifying payment webhook signatures | `whsec_aiopen_r2_test` (required value for the graders' tests) |
 | `WEBHOOK_TOLERANCE_SECONDS` | A webhook signed more than this many seconds ago (or ahead) is rejected, so captured requests can't be replayed | `300` |
+| `RIDER_OFFLINE_SECONDS` | A rider with no location ping for this many seconds is offline (not offered orders) | `60` |
 | `EVAL_ENABLED` | Turns on the `POST /api/eval/actors` test hook | `true` for local testing, `false` in real production |
 | `EVAL_TOKEN_MINUTES` | Lifetime of access tokens handed out by the eval hook | `1440` (24 hours) |
 | `EVAL_SPREAD_METERS` | Eval restaurants are placed randomly within this distance of `near` | `2000` |
@@ -174,7 +175,8 @@ curl -X POST http://localhost:8010/api/eval/actors -H "Content-Type: application
 Response (`200`):
 ```json
 {
-  "riders":      [{ "id": "...", "token": "eyJ...", "refresh_token": "...", "capacity": 2 }],
+  "riders":      [{ "id": "...", "token": "eyJ...", "refresh_token": "...", "capacity": 2,
+                    "lat": 22.5791, "lng": 88.3673 }],
   "restaurants": [{ "id": "...", "token": "eyJ...", "refresh_token": "...",
                     "menu": [{ "id": "...", "name": "Chicken Biryani", "price": 250.0 }, "..."] }],
   "customers":   [{ "id": "...", "token": "eyJ...", "refresh_token": "..." }]
@@ -183,7 +185,8 @@ Response (`200`):
 - Actors are real accounts, created through the same code as `/api/auth/register`.
 - Each restaurant gets a ready-made menu (Chicken Biryani 250, Paneer Roll 120, Mango Lassi 60), so tests can order straight away.
 - `token` is an access token valid for `EVAL_TOKEN_MINUTES` (24 hours by default), so long test runs don't hit expiry.
-- Restaurants are placed randomly within `EVAL_SPREAD_METERS` (2 km by default) of `near`.
+- Restaurants and riders are placed randomly within `EVAL_SPREAD_METERS` (2 km by default) of `near`. `near.lat` must be within ±85°.
+- Riders start **online** at their returned `lat`/`lng`, as if they had just sent a location ping. Like any rider, they go offline after `RIDER_OFFLINE_SECONDS` (60) without a ping.
 - At most `EVAL_MAX_ACTORS_PER_TYPE` (200 by default) of each type per request.
 
 ### Menus
@@ -285,6 +288,20 @@ Response (`200`): `{"received": true, "duplicate": false, "result": "PAID"}`
 
 `amount` is in rupees, like `total`; `560` and `560.0` are both accepted.
 
+### Rider locations
+Riders send their position every 5 seconds while working. Only the rider themself can send it (`rider_id` must be their own id).
+```bash
+curl -X POST http://localhost:8010/api/riders/<rider_id>/location -H "Authorization: Bearer <rider_token>" \
+  -H "Content-Type: application/json" -d '{"lat":22.5801,"lng":88.3702}'
+```
+Response (`200`):
+```json
+{ "rider_id": "...", "lat": 22.5801, "lng": 88.3702, "online": true, "last_seen": "2026-12-26T18:41:47.126Z" }
+```
+- Each ping marks the rider **online**. With no ping for `RIDER_OFFLINE_SECONDS` (60), they're **offline** and won't be offered orders. The next ping brings them back.
+- Extra fields (`heading`, `speed`, ...) are accepted and ignored. Latitude must be within ±85.05° (a Redis GEO limit).
+- Only the latest position is kept; there is no location history.
+
 ### Error format
 Every error, from any endpoint, has the same shape:
 ```json
@@ -341,6 +358,7 @@ Every error, from any endpoint, has the same shape:
 | GET | `/api/orders/{order_id}` | Order's customer/restaurant/rider, admin | View an order |
 | POST | `/api/orders/{order_id}/status` | Depends on the change (see table above) | Move an order to a new status |
 | POST | `/api/payments/webhook` | Signed (`X-Signature`) | Payment provider events |
+| POST | `/api/riders/{rider_id}/location` | That rider | Send current location (every 5 s) |
 | POST | `/api/eval/actors` | Public, test-only | Create test actors (needs `EVAL_ENABLED=true`) |
 | GET | `/health` | Public | Checks Postgres and Redis |
 | GET | `/docs` | Public | OpenAPI docs |
@@ -388,6 +406,10 @@ app/
     schemas.py       Webhook event and response shapes
     service.py       Process an event idempotently, mark orders paid
     router.py        POST /api/payments/webhook
+  riders/
+    schemas.py       Location ping request/response shapes
+    service.py       Record pings, find online riders nearby, remove offline riders (Redis)
+    router.py        POST /api/riders/{id}/location
 migrations/        Alembic database migrations
 tests/             Unit and integration tests (cases listed in TEST_CASES.md)
 ```
@@ -409,6 +431,16 @@ tests/             Unit and integration tests (cases listed in TEST_CASES.md)
 3. **Mark paid**: for `payment.succeeded`, after checking the order exists and the amount matches, one conditional `UPDATE orders SET payment_status = 'PAID' WHERE payment_status = 'UNPAID' AND status <> 'CANCELLED'` runs, and the event is stored in the same transaction.
 4. **Same event twice at once**: both requests may pass step 2. The order row lock makes the second update wait and then match nothing, and the second insert of the same event id does nothing, so the second request just reports the first one's result as a duplicate.
 
+### How rider locations work
+Pings arrive every 5 seconds per rider and only the latest position matters, so they live in **Redis only** (nothing is written to Postgres):
+- `riders:geo`: a Redis GEO set, rider id → latest position. It answers "which riders are within X meters of this point, nearest first" in one command (`GEOSEARCH`).
+- `riders:last_seen`: a sorted set, rider id → time of the last ping.
+- Each ping is also published on the Redis channel `rider:<id>:location`; live tracking (Phase 6) will listen there, so no database lookup happens per ping.
+
+One ping is one round trip to Redis: the three commands above run together as a transaction.
+
+**Online** means "last ping at most `RIDER_OFFLINE_SECONDS` ago". The nearest-rider search (used by dispatch) checks each candidate's last-seen time itself, so a rider drops out at exactly 60 s with no background job. A separate cleanup (`remove_offline_riders`) deletes stale riders from both sets in one atomic Redis script, so a rider who pings mid-cleanup can't be removed by mistake. The dispatch worker will run it every few seconds (Phase 5).
+
 ### Data model
 - `users`: every account (email unique and stored lowercase, Argon2 password hash, role, name, phone).
 - `restaurants` / `riders`: extra details for those roles. They share the user's id, so a restaurant's id **is** its user id.
@@ -418,6 +450,7 @@ tests/             Unit and integration tests (cases listed in TEST_CASES.md)
 - `order_items`: copies of name, unit price and quantity at order time (plus a link to the menu item, cleared if it's deleted).
 - `order_events`: history of every status change (from, to, who, role, reason, when).
 - `payment_events`: every processed webhook event, keyed by the provider's event id (type, order, amount, result, when).
+- Redis: `riders:geo` (positions) and `riders:last_seen` (last ping times); see [How rider locations work](#how-rider-locations-work).
 
 ---
 
@@ -432,7 +465,7 @@ Test cases are documented in [`TEST_CASES.md`](TEST_CASES.md) with IDs (e.g. `U1
 Current known limitations (updated as modules are built):
 
 **Not built yet**
-- Rider locations, dispatch, tracking and AI support (see [Feature status](#feature-status)).
+- Dispatch, tracking and AI support (see [Feature status](#feature-status)).
 
 **Orders and menus**
 - **Riders can't be assigned yet.** `rider_id` is set by dispatch (built later), so until then only an admin can move an order past `READY`.
@@ -451,6 +484,15 @@ Current known limitations (updated as modules are built):
 - **Body that isn't valid JSON gets `422`, not `401`.** FastAPI parses JSON before the signature check runs. Nothing is processed either way.
 - **No endpoint to list payment events**, and the `payment_events` table is never cleaned up.
 - **One webhook secret.** Rotating it means a short window where events signed with the old secret fail (the provider retries).
+
+**Rider locations**
+- **Stale riders aren't cleaned out of Redis yet.** They're already excluded from the nearest-rider search after 60 s, but they stay in the Redis sets until the cleanup runs, and it's only scheduled once the worker exists (Phase 5).
+- **No location history.** Only the latest position is kept, so past routes can't be replayed or audited.
+- **No "go offline" button.** A rider goes offline only by not pinging for 60 s.
+- **Late pings can overwrite newer ones.** The last ping to *arrive* wins; a delayed older ping could briefly move a rider back. Client timestamps are ignored.
+- **Online time uses the API server's clock.** With several API instances, their clocks must be in sync (normal on hosting platforms).
+- **No rate limit on pings yet** (planned in the bonus phase).
+- **Latitude is limited to ±85.05°**, a Redis GEO limit (no city is affected).
 - **Deployment is not set up yet.** It will target Render; on the free tier there are no background workers and web services sleep after about 15 minutes idle (details in `PLAN.md`).
 
 **Auth**
@@ -464,7 +506,7 @@ Current known limitations (updated as modules are built):
 
 **Eval hook**
 - Eval actors get a random password that is never shown, so they can't log in by password; they use the returned tokens (and refresh tokens).
-- Eval riders don't have a location yet; rider locations come with the rider location module.
+- Eval riders start online but still go offline after 60 s without pings. A grader that waits longer than that before dispatching must have the riders ping.
 - At most `EVAL_MAX_ACTORS_PER_TYPE` actors of each type per request (200 by default).
 
 **Local setup**

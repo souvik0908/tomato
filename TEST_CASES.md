@@ -150,3 +150,31 @@ Since Phase 3, tests that accept an order first pay for it through the signed we
 | I3.11 | Malformed data | order placed | `payment.succeeded` without `amount`; with `order_id: "abc"` | `422 VALIDATION_ERROR` naming `body.data.amount` / `body.data.order_id` | M1 (validation) |
 | I3.12 | Accept only after payment | order placed | restaurant accepts; admin accepts; pay; restaurant accepts | `409 PAYMENT_REQUIRED` twice; then `200 ACCEPTED` | M6 |
 | I3.13 | New orders are unpaid | none | place an order | `payment_status: UNPAID` | M6 |
+
+---
+
+## Phase 4 — Rider locations (M3)
+
+Redis is shared by all tests in a run, so location tests use a random, far-away spot each time to avoid seeing other tests' riders. Times are passed in (`now=...`) instead of waiting 60 real seconds.
+
+### Unit test cases
+
+| ID | Function | Input | Expected | Covers |
+|---|---|---|---|---|
+| U4.1 | `LocationPing` validation | `lat` 85.06 / -85.06; `lng` 181; missing `lng`; extra fields `heading`, `speed` | first four rejected; extra fields accepted and dropped | M1 (validation), M3 |
+| U4.2 | `random_point_near` | point at `lng` 179.999 with a 5 km spread, 200 times | every `lng` stays within -180..180 | Eval hook |
+
+### Integration test cases
+
+| ID | Scenario | Setup | Steps | Expected | Covers |
+|---|---|---|---|---|---|
+| I4.1 | Rider sends location | eval rider | `POST /api/riders/{own id}/location` | `200 {rider_id, lat, lng, online: true, last_seen}`; Redis holds the position and last-seen time | M3 |
+| I4.2 | Only the rider themself | 2 eval riders, customer, restaurant, admin | rider pings for the other rider's id; customer/restaurant/admin ping; no token | `403 FORBIDDEN` for all four; `401 AUTH_REQUIRED` | M1 (roles) |
+| I4.3 | Body validation | eval rider | `lat: 95`; missing `lng`; valid body with extra `heading` | `422`; `422`; `200` | M1 (validation) |
+| I4.4 | Nearest online riders | riders at 100 m, 500 m and 3 km from a point | search 1 km around the point | the 100 m and 500 m riders, nearest first, with distances close to 100 and 500 | M3, M4 prep |
+| I4.5 | Offline after 60 s of silence | riders last seen 60 s and 61 s ago | search | the 60 s rider is included, the 61 s one isn't | M3 |
+| I4.6 | A new ping brings a rider back | rider last seen 61 s ago | rider pings again; search | found | M3 |
+| I4.7 | Cleanup of offline riders | one stale rider, one fresh rider | `remove_offline_riders` | returns only the stale rider; it's gone from both Redis sets; the fresh one stays | M3 |
+| I4.8 | Pings are broadcast | subscribed to `rider:<id>:location` | rider pings | a message with `rider_id`, `lat`, `lng`, `at` arrives | M5 prep |
+| I4.9 | Latest position wins | rider | ping at A, then at B | Redis position is B | M3 |
+| I4.10 | Eval riders are online near `near` | `EVAL_ENABLED=true` | create 5 riders near a random spot | each response rider has `lat`/`lng` within `EVAL_SPREAD_METERS`; all 5 found by the online search around `near` | Eval hook, M3 |

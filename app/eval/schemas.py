@@ -2,8 +2,8 @@
 Request/response shapes for the eval test hook.
 
 The field names here are fixed by the graders' automated tests; do not rename them.
-`refresh_token` (everyone) and `menu` (restaurants) are extra fields we add on
-top of the required ones.
+`refresh_token` (everyone), `menu` (restaurants) and `lat`/`lng` (riders) are
+extra fields we add on top of the required ones.
 """
 
 import uuid
@@ -18,8 +18,8 @@ MAX_ACTORS = settings.eval_max_actors_per_type
 
 
 class NearPoint(BaseModel):
-    # Strictly between the poles: points can't be spread around a pole.
-    lat: float = Field(gt=-90, lt=90, description="Latitude in degrees")
+    # Riders placed here are stored in Redis GEO, which only covers about ±85°.
+    lat: float = Field(ge=-85, le=85, description="Latitude in degrees (±85)")
     lng: Longitude
 
 
@@ -51,6 +51,8 @@ class EvalActor(BaseModel):
 
 class EvalRider(EvalActor):
     capacity: int
+    lat: float = Field(description="Starting position (the rider is online from creation)")
+    lng: float
 
 
 class EvalMenuItem(BaseModel):

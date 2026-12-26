@@ -9,6 +9,8 @@ import random
 
 EARTH_RADIUS_METERS = 6_371_000
 METERS_PER_DEGREE_LAT = 111_320
+# Redis GEO can't store points closer to the poles than this (a limit of its map projection).
+MAX_GEO_LAT = 85.05112878
 
 
 def distance_meters(lat1: float, lng1: float, lat2: float, lng2: float) -> float:
@@ -32,4 +34,5 @@ def random_point_near(lat: float, lng: float, max_meters: float) -> tuple[float,
 
     d_lat = distance * math.cos(angle) / METERS_PER_DEGREE_LAT
     d_lng = distance * math.sin(angle) / (METERS_PER_DEGREE_LAT * math.cos(math.radians(lat)))
-    return lat + d_lat, lng + d_lng
+    # Wrap around the date line so longitude stays within -180..180.
+    return lat + d_lat, (lng + d_lng + 180) % 360 - 180
