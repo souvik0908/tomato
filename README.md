@@ -22,7 +22,7 @@ The full brief is in [`REQUIREMENTS.md`](REQUIREMENTS.md), and the build plan an
 | Queue-driven dispatch, 30s offers, race safety | M4 | Done |
 | Live tracking over SSE with ETA | M5 | Done |
 | AI support + delay classification | M7 | Done |
-| Dispatch race tests, simulator | G1, G2 | Not started |
+| Dispatch race tests, simulator (200 orders, 100 riders) | G1, G2 | Done |
 | Batching, surge, rate limiting | Bonus | Not started |
 
 ---
@@ -448,6 +448,44 @@ An order is late when it has spent longer in its current stage than that stage's
 
 In the pickup and delivery stages, a late order whose rider stopped sending locations gets `RIDER_OFFLINE` instead. Orders within their limit are `ON_TIME` (shown in support answers, not in this list). `count` is the number of late orders before `limit` is applied.
 
+### Simulator (200 orders, 100 moving riders)
+`scripts/simulate.py` plays every role against a running server, over HTTP only, so it works locally or against the deployed URL:
+1. Creates 20 restaurants, 100 customers and 100 riders (capacity 2) with the eval hook.
+2. Customers place 200 orders spread over 60 s and pay through the signed webhook.
+3. Restaurants accept, "cook" (5 to 15 min, sped up), and mark `READY`.
+4. Riders ping every 5 s, accept every offer, ride to the restaurant (`PICKED_UP`) and on to the customer (`DELIVERED`). Idle riders wander.
+
+The server needs `EVAL_ENABLED=true`, a running worker, and the same `WEBHOOK_SECRET` (read from the environment or `.env`, or pass `--webhook-secret`).
+```bash
+# Terminal 1: the API with the eval hook and the worker on
+EVAL_ENABLED=true RUN_WORKER_IN_API=true uv run uvicorn app.main:app --port 8010
+# (PowerShell: $env:EVAL_ENABLED='true'; $env:RUN_WORKER_IN_API='true'; uv run uvicorn ...)
+
+# Terminal 2
+uv run python scripts/simulate.py --base-url http://localhost:8010
+uv run python scripts/simulate.py --base-url http://localhost:8010 --orders 50 --riders 20 --speed 20
+```
+Options: `--orders`, `--riders`, `--restaurants`, `--customers`, `--near LAT LNG`, `--capacity`, `--speed` (riders move and kitchens cook this many times faster than real life, default 10), `--ramp` (seconds over which orders are placed), `--ping-seconds`, `--poll-seconds`, `--timeout`. Dispatch, offer timeouts and pings run at real speed; a default run takes about 5 minutes.
+
+It ends with a summary and four checks, and exits with code `1` if any fails:
+```
+Tomato simulation: 200 orders, 100 riders (capacity 2), speed x10, took 4m54s
+Orders:    200 placed, 200 delivered, stuck: none
+Assign:    READY -> rider accepted   p50 1.5s  p95 2.5s  max 3.5s  (n=200)
+Delivery:  placed -> delivered       p50 117.8s  p95 197.6s  max 284.8s  (n=200)
+Offers:    200 seen, 200 accepted, refused: none, foreign ignored: 0
+Errors:    none
+Checks:
+  [PASS] no order went to two riders
+  [PASS] no rider held more than their capacity
+  [PASS] server agrees on every order's rider
+  [PASS] every order delivered
+```
+- **Two riders:** the simulator remembers who got each order; a second successful accept for the same order is a failure.
+- **Capacity:** each rider's orders (accepted, not yet delivered) must never exceed their capacity.
+- **Server agrees:** at the end, each order's `rider_id` from `GET /api/orders/{id}` must be the rider who accepted it.
+- Times are real seconds. "Foreign" offers are for orders this run didn't place (e.g. left over from an earlier run nearby); they're ignored.
+
 ### Error format
 Every error, from any endpoint, has the same shape:
 ```json
@@ -588,7 +626,10 @@ app/
     service.py       The tool-calling loop with fallback; the late orders list
     router.py        POST /api/support/ask, GET /api/admin/delays
 migrations/        Alembic database migrations
+scripts/
+  simulate.py      Simulator: 200 orders and 100 moving riders over HTTP, with checks
 tests/             Unit and integration tests (cases listed in TEST_CASES.md)
+  test_races.py    Dispatch race tests (many riders, workers and requests at once)
 ```
 
 ### How authentication works
@@ -676,6 +717,15 @@ For each viewer, the stream:
 
 Test cases are documented in [`TEST_CASES.md`](TEST_CASES.md) with IDs (e.g. `U1.4` for unit, `I1.7` for integration). Each test in `tests/` references its ID. Integration tests use real Postgres and Redis from Docker Compose, because things like row locks can't be faked reliably. They run on separate test databases (see [Run the tests](#6-run-the-tests)).
 
+**Race tests** (`tests/test_races.py`) fire many requests and worker jobs at the same moment, then check the database: every assigned order has exactly one accepted offer from its own rider, and every rider's `active_load` equals the orders they hold and never exceeds capacity.
+- 20 riders near one order: 20 dispatch jobs at once make one offer; then all 20 riders try to accept it while 20 more dispatches run. One wins, the rest get `404`.
+- 30 orders, 10 riders of capacity 2: two dispatch jobs per order race the riders accepting, round after round. Exactly 20 orders are assigned, every rider holds 2, and the other 10 wait without offers.
+- Accept racing the offer's expiry job: either the accept wins (order assigned, no other offer) or the expiry wins (`409 OFFER_EXPIRED`, order offered to the next rider), never both.
+- A payment webhook replayed 10 times at once after the order moved on, plus a new event for the same payment: duplicates and `ALREADY_PAID`, order unchanged.
+- Admin cancelling while the rider accepts: always `CANCELLED`, the rider's slot is free, and no offer is left open.
+
+**Simulator in the test suite:** a small run of the same script (8 orders, 4 riders, 600x speed, real worker) checks it still works end to end.
+
 ---
 
 ## Limitations
@@ -756,6 +806,13 @@ Current known limitations (updated as modules are built):
 - Eval actors get a random password that is never shown, so they can't log in by password; they use the returned tokens (and refresh tokens).
 - Eval riders start online but still go offline after 60 s without pings. A grader that waits longer than that before dispatching must have the riders ping.
 - At most `EVAL_MAX_ACTORS_PER_TYPE` actors of each type per request (200 by default).
+
+**Simulator**
+- **Riders move in straight lines** at a fixed speed, and every rider accepts every offer, so rejections and offer timeouts are not exercised (the tests cover those).
+- **It polls for offers** (`GET /offers` every second per rider), since riders have no push channel. 100 riders mean about 100 requests per second plus 20 pings per second.
+- **Race checks are from the outside:** the simulator can only see what the API returns. The race tests check the database itself.
+- **It creates real accounts and orders** in whatever database the server uses. Run it against a development or test deployment, not real data.
+- **Times include the simulator's own delays** (polling every second), so assignment times are up to a second longer than the server's.
 
 **Local setup**
 - **The test databases live on the same Docker Postgres and Redis servers** as the development ones. The data is fully separate (`tomato_test` database, Redis db `1`), but the servers are shared. Production (Render) uses its own servers, so it is never touched by tests.

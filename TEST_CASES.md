@@ -288,3 +288,22 @@ No test ever calls a real LLM: an autouse fixture empties `OPENAI_API_KEY` and m
 | I7.10 | Admin delays | unpaid 12 min; ACCEPTED 40 min; on time; delivered long ago | `GET /api/admin/delays`; `?reason=KITCHEN_SLOW`; `?limit=1` | the two late ones with reasons, most overdue first; on-time and finished not listed; filter and limit work | M7 (ops) |
 | I7.11 | Rider reasons | READY, rider rejected, 8 min; rider assigned 15 min ago and offline | list | `RIDER_OFFERS_DECLINED`; `RIDER_OFFLINE` with the rider id | M7 |
 | I7.12 | Admin only | customer, restaurant, no token, bad params | list | `403`, `403`, `401`; `reason=BORED`, `limit=0`, `limit=501` → `422` | M1 |
+
+---
+
+## Phase 8 — Race tests and simulator (G1, G2)
+
+Unit tests for the state machine, signatures, ETA and idempotency were written in earlier phases, as were the first race tests (I1.7, I2.6, I2.14, I3.3, I5.13 to I5.15). The tests below add bigger races. After each race they check, in the database: every assigned order has exactly one `ACCEPTED` offer, from its own rider; every rider's `active_load` equals the orders they hold and is at most their capacity.
+
+### Integration test cases
+
+| ID | Scenario | Setup | Steps | Expected | Covers |
+|---|---|---|---|---|---|
+| I8.1 | 20 riders, one order | 20 riders 100 m to 2 km away, READY order | 20 dispatches at once; then all 20 riders accept the offer while 20 more dispatches run | one offer only; one `200`, 19 `404`; order has the offer's rider; total load 1; no new offers | M4 (never two riders) |
+| I8.2 | More orders than room | 10 riders, capacity 2; 30 READY orders | each round: 2 dispatches per order and every rider accepting every offer, all at once; until 20 assigned | invariants after every round; 20 assigned, every rider load 2; further dispatches make no offers | M4 (capacity) |
+| I8.3 | Accept vs expiry | 8 rounds, 2 riders each; offer expiring in 50 ms | accept at 0 to 60 ms, expiry job at 55 to 65 ms, together | accepted: order has the rider, only that offer; or `409 OFFER_EXPIRED`: offer `EXPIRED`, no rider, load 0, next rider offered | M4 (30 s timeout) |
+| I8.4 | Webhook replay later | paid order moved to READY | same event 10 times at once; then a new event for the same order | all `200` duplicate `PAID`; then `ALREADY_PAID`; order still READY and PAID | M6 (idempotent) |
+| I8.5 | Cancel vs accept | 5 rounds; READY order offered to a rider | rider accepts while admin cancels, at once | always `CANCELLED`; rider load 0; accept `200` or `409` (`OFFER_NOT_PENDING`/`ORDER_UNAVAILABLE`); no pending offer | M2, M4 |
+| I8.6 | Simulator, small | in-process app, real worker | `simulate()` with 8 orders, 4 riders, capacity 2, 600x speed | no errors; 8 placed and delivered; 8 assignment times; all checks pass | G2 |
+
+The full simulator run (200 orders, 100 riders) is run by hand; see README "Simulator".

@@ -66,6 +66,13 @@
   - Response: `answer`, `answered_by` (`llm`/`fallback`), `order_id`, `status`, `eta_seconds`, `delay`, `tools_used`. The facts come from the server, not the model.
   - Delays: a time limit per stage, in `.env` (pay 10 min, restaurant accepts 5, cooking 20, finding a rider 5, pickup 10, delivery = ETA + 10). The stage over its limit gives the reason: `PAYMENT_PENDING`, `RESTAURANT_SLOW_TO_ACCEPT`, `KITCHEN_SLOW`, `NO_RIDER_AVAILABLE`, `RIDER_OFFERS_DECLINED`, `RIDER_SLOW_TO_PICKUP`, `DELIVERY_SLOW`, `RIDER_OFFLINE`; otherwise `ON_TIME`. No "rider not moving" reason (no position history).
   - Ops: admin-only `GET /api/admin/delays` lists active orders that are late right now, with reasons, computed on request (nothing stored).
+- **Race tests and simulator (chosen by user):**
+  - Existing race tests (I5.13 to I5.15, I3.3, I2.6, I2.14, I1.7) stay. New `tests/test_races.py` adds: 20 riders racing for one order, 30 orders for 10 capacity-2 riders with dispatches and accepts racing, accept racing the expiry job, webhook replay after the order moved on, and cancel racing accept. Each checks the invariants in the database.
+  - "20 riders accepting the same offer": an offer belongs to one rider, so 19 get `404`; the real race is between dispatch jobs and accepts, which the tests cover.
+  - `scripts/simulate.py`: HTTP only, against any `--base-url` (local or Render). Plays every role: eval hook, orders, signed webhook, restaurant accept/READY, riders ping every 5 s, auto-accept, ride, PICKED_UP, DELIVERED.
+  - Time: real 5 s pings and real dispatch; `--speed` (default 10) speeds up rider movement and cooking; orders spread over `--ramp` (60 s). A default run takes about 5 minutes.
+  - Output: console summary (delivered/stuck, READY→accepted p50/p95/max, offers, errors) and four checks (no order to two riders, no rider over capacity, server agrees on every rider, all delivered). Exit code `1` on failure.
+  - A small run (8 orders, 4 riders, 600x speed, real worker) is part of the test suite.
 - Validation errors return `422` (FastAPI default) with code `VALIDATION_ERROR`.
 
 ## Proposed stack
@@ -195,9 +202,9 @@ tests/              # unit + integration (dispatch races)
 - [x] Delay classifier and admin endpoint
 
 ### Phase 8 — Tests & simulator (G1, G2)
-- [ ] Unit: state machine, signature verification, ETA, idempotency
-- [ ] Integration: 20 riders accepting the same offer concurrently (exactly one wins); a capacity-2 rider with 5 concurrent accepts (max 2); parallel dispatch workers on the same order; webhook replay
-- [ ] `scripts/simulate.py`: 200 orders, 100 riders moving with pings every 5s, auto-accept, summary stats
+- [x] Unit: state machine, signature verification, ETA, idempotency (written in earlier phases)
+- [x] Integration: 20 riders racing for one order (exactly one wins); a capacity-2 rider with 5 concurrent accepts (max 2, I5.15); parallel dispatch workers on the same order; 30 orders for 10 riders; accept vs expiry; cancel vs accept; webhook replay
+- [x] `scripts/simulate.py`: 200 orders, 100 riders moving with pings every 5s, auto-accept, summary stats and checks (full run: 200/200 delivered, all checks pass)
 
 ### Phase 9 — Bonus
 - [ ] Batching: offer a second order to a rider already carrying one if the pickup is near and the drop is roughly on route (capacity permitting)
