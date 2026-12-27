@@ -1,0 +1,135 @@
+# Render Blueprint: the Tomato API on Render's free tier.
+#
+# One web service (the queue worker runs inside it: RUN_WORKER_IN_API=true),
+# a Postgres database and a Key Value (Redis) instance.
+# Deploy: Render dashboard > New > Blueprint > pick this repo.
+# Render asks for OPENAI_API_KEY (an OpenRouter key; sync: false); JWT_SECRET and ADMIN_PASSWORD
+# are generated, and can be read in the service's Environment tab.
+
+services:
+  - type: web
+    name: tomato-api
+    runtime: docker
+    plan: free
+    healthCheckPath: /health
+    envVars:
+      - key: DATABASE_URL
+        fromDatabase:
+          name: tomato-db
+          property: connectionString
+      - key: REDIS_URL
+        fromService:
+          type: keyvalue
+          name: tomato-redis
+          property: connectionString
+
+      - key: JWT_SECRET
+        generateValue: true
+      - key: JWT_ACCESS_MINUTES
+        value: "15"
+      - key: JWT_REFRESH_DAYS
+        value: "30"
+      - key: ADMIN_EMAIL
+        value: admin@example.com
+      - key: ADMIN_PASSWORD
+        generateValue: true
+
+      # Must be exactly this, so the graders can sign payment webhooks.
+      - key: WEBHOOK_SECRET
+        value: whsec_aiopen_r2_test
+      - key: WEBHOOK_TOLERANCE_SECONDS
+        value: "300"
+
+      - key: RIDER_OFFLINE_SECONDS
+        value: "60"
+      - key: DISPATCH_RADII_METERS
+        value: "[3000,5000,8000]"
+      - key: OFFER_TIMEOUT_SECONDS
+        value: "30"
+      - key: DISPATCH_RETRY_SECONDS
+        value: "10"
+      - key: BATCHING_ENABLED
+        value: "true"
+      - key: BATCH_PICKUP_METERS
+        value: "500"
+      - key: BATCH_MAX_DETOUR_METERS
+        value: "1500"
+      - key: SURGE_ENABLED
+        value: "true"
+      - key: SURGE_AREA_METERS
+        value: "3000"
+      - key: SURGE_RATIO
+        value: "1.5"
+      - key: SURGE_EXTRA_RADIUS_METERS
+        value: "13000"
+      # Free tier has no background workers, so the worker runs in the API process.
+      - key: RUN_WORKER_IN_API
+        value: "true"
+
+      - key: ETA_SPEED_KMH
+        value: "20"
+      - key: ETA_ROAD_FACTOR
+        value: "1.3"
+      - key: TRACK_HEARTBEAT_SECONDS
+        value: "15"
+
+      - key: OPENAI_API_KEY
+        sync: false
+      - key: OPENAI_BASE_URL
+        value: https://openrouter.ai/api/v1
+      - key: OPENAI_MODEL
+        value: nvidia/nemotron-3.5-super-vl:free
+      - key: LLM_TIMEOUT_SECONDS
+        value: "15"
+      - key: SUPPORT_MAX_TOOL_ROUNDS
+        value: "4"
+      - key: SUPPORT_MAX_HISTORY
+        value: "10"
+
+      - key: DELAY_PAYMENT_MINUTES
+        value: "10"
+      - key: DELAY_ACCEPT_MINUTES
+        value: "5"
+      - key: DELAY_COOKING_MINUTES
+        value: "20"
+      - key: DELAY_ASSIGN_MINUTES
+        value: "5"
+      - key: DELAY_PICKUP_MINUTES
+        value: "10"
+      - key: DELAY_DELIVERY_SLACK_MINUTES
+        value: "10"
+
+      - key: RATE_LIMIT_ENABLED
+        value: "true"
+      - key: RATE_LIMIT_DEFAULT_PER_MINUTE
+        value: "300"
+      - key: RATE_LIMIT_PINGS_PER_MINUTE
+        value: "30"
+      - key: RATE_LIMIT_SUPPORT_PER_MINUTE
+        value: "10"
+      - key: RATE_LIMIT_AUTH_PER_MINUTE
+        value: "20"
+
+      # The graders' test hook (POST /api/eval/actors).
+      - key: EVAL_ENABLED
+        value: "true"
+      - key: EVAL_TOKEN_MINUTES
+        value: "1440"
+      - key: EVAL_SPREAD_METERS
+        value: "2000"
+      - key: EVAL_MAX_ACTORS_PER_TYPE
+        value: "200"
+
+  - type: keyvalue
+    name: tomato-redis
+    plan: free
+    # Only services in this Render account can connect.
+    ipAllowList: []
+    # Queue jobs and rider positions must never be evicted.
+    maxmemoryPolicy: noeviction
+
+databases:
+  - name: tomato-db
+    plan: free
+    databaseName: tomato
+    user: tomato

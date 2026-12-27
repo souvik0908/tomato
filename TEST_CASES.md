@@ -355,3 +355,14 @@ Surge tests use the default settings (3 km area, ratio 1.5, 13 km surge radius).
 | I9.16 | No surge when riders are near | a near rider and a far one (10 km); near rider rejects the first offer | dispatch round 2; then with surge off | offer goes back to the near rider, not surge; with surge off the far rider is never asked | Surge, config |
 | I9.17 | Beyond the surge radius | one rider 15 km away | dispatch | nobody (`None`) | Surge |
 | I9.18 | Counting | within 3 km: 3 READY unassigned orders, 2 idle riders, a busy rider, a rider with an open offer, an offline rider, an order with a rider; outside: an idle rider 5 km away, an order 4 km away | `measure_surge` | waiting 3, free 2, surging | Surge |
+
+## Phase 10 — Deploy
+
+These are run by hand against a running server (local Docker image, then the Render URL), not in `pytest`.
+
+| ID | Check | How | Expected |
+|---|---|---|---|
+| D10.1 | Image starts on an empty database | `docker run` the image against a new database | all migrations run, then uvicorn; `/health` ok |
+| D10.2 | Public contract | `scripts/smoke.py --base-url <url>` | every line `[PASS]`: health, docs, eval hook shape, Idempotency-Key repeat, bad signature refused, signed webhook and replay, status changes, ping, offers list shape, accept, order shows the rider, tracking stream snapshot to final status then closed |
+| D10.3 | End to end under load | `scripts/simulate.py --base-url <url>` (20 orders, 10 riders locally) | all delivered, all four checks pass |
+| D10.4 | Client IP behind the proxy | 21 logins with `X-Forwarded-For: A`, then one with `B` | 21st from A `429`; B `401` |
