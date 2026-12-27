@@ -320,6 +320,7 @@ Rate limiting stays on in every test (an autouse fixture sets limits no test rea
 |---|---|---|---|---|
 | U9.1 | `rule_for` | login, register, refresh, ping, offers, support ask, admin, orders, track, webhook, eval, /health, /docs, /openapi.json | `auth` (per IP) / `pings` / `support` / `general`; webhook, eval and non-`/api` paths not limited | Rate limiting |
 | U9.2 | `caller` | valid token in header; in `?token=`; none; bad token; expired token; valid token on an auth rule; no client | `user:<id>` twice, then `ip:<address>` ×4, `ip:unknown` | Rate limiting |
+| U9.3 | `detour_meters` | rider 300 m before restaurant R, customer 1 at 1 km; customer 2 at the same spot / 200 m further / 3 km the other way; restaurant 2 400 m on with customer 2 before customer 1 | 0; 200; 4000 (best drop order); 0 | Batching |
 
 ### Integration test cases
 
@@ -332,3 +333,15 @@ Rate limiting stays on in every test (an autouse fixture sets limits no test rea
 | I9.5 | Not limited | general 1, auth 1 | webhook, eval hook, /health, /openapi.json, 3 times each | never `429`, no rate limit headers | Test hooks |
 | I9.6 | Redis down | general 1; Redis calls raise | 3 requests | all go through, no rate limit headers | Fail open |
 | I9.7 | Switched off | `RATE_LIMIT_ENABLED=false`, general 1 | 3 requests | no `429`, no headers | Config |
+
+Batching tests use the default limits (500 m pickup, 1.5 km detour) and one layout: rider A 300 m before restaurant R holding order 1 (READY, not picked up, customer 1 km past R); idle rider B 100 m past R (nearer).
+
+| ID | Scenario | Setup | Steps | Expected | Covers |
+|---|---|---|---|---|---|
+| I9.8 | Batch rider first | order 2 from R, customer 1.2 km past R | dispatch; A lists offers; A accepts | offer to A (not nearer B) with `batch_with_order_id` = order 1, also in the list; A load 2 | Batching |
+| I9.9 | Detour too big | order 2's customer 3 km the other way | dispatch | offer to B, not batched | Batching |
+| I9.10 | Restaurants too far apart | order 2 from a restaurant 800 m from R | dispatch | offer to B | Batching |
+| I9.11 | Already picked up | A marks order 1 PICKED_UP | dispatch order 2 | offer to B | Batching |
+| I9.12 | Busy, no match | B offline; order 2 with a big detour | dispatch; then with batching off | nobody (`None`); then A (nearest with room), not batched | Batching, config |
+| I9.13 | Open offer | only A online; A has an unanswered offer for order 1 | dispatch order 2; A accepts order 1; dispatch again | nobody; then a batched offer to A | Batching |
+| I9.14 | Batch rider offline | A silent for 2 min | dispatch order 2 | offer to B | Batching |

@@ -24,7 +24,8 @@ The full brief is in [`REQUIREMENTS.md`](REQUIREMENTS.md), and the build plan an
 | AI support + delay classification | M7 | Done |
 | Dispatch race tests, simulator (200 orders, 100 riders) | G1, G2 | Done |
 | Rate limiting (per user/IP, per endpoint group) | Bonus | Done |
-| Batching, surge | Bonus | Not started |
+| Batching 2 orders on one route to one rider | Bonus | Done |
+| Surge-aware assignment | Bonus | Not started |
 
 ---
 
@@ -75,6 +76,9 @@ Every setting is required. The app refuses to start and names any missing variab
 | `DISPATCH_RADII_METERS` | Search radii around the restaurant, tried in order (JSON list) | `[3000,5000,8000]` |
 | `OFFER_TIMEOUT_SECONDS` | How long a rider has to accept an offer | `30` |
 | `DISPATCH_RETRY_SECONDS` | How often orders still waiting for a rider are retried. Must divide 60 (e.g. 5, 10, 15, 20, 30). | `10` |
+| `BATCHING_ENABLED` | Batch 2 orders on one route (and offer only to idle riders otherwise). `false`: nearest rider with room | `true` |
+| `BATCH_PICKUP_METERS` | A second order's restaurant must be this close to the first one's | `500` |
+| `BATCH_MAX_DETOUR_METERS` | Most extra distance a second order may add to the rider's trip | `1500` |
 | `RUN_WORKER_IN_API` | `true`: the dispatch worker runs inside the API process (one process to run, e.g. Render's free tier). `false`: run it separately (step 5b). | `true` locally, `false` when a separate worker runs |
 | `ETA_SPEED_KMH` | Average rider speed used for the ETA | `20` |
 | `ETA_ROAD_FACTOR` | Straight-line distance is multiplied by this, since roads aren't straight (at least 1) | `1.3` |
@@ -345,8 +349,10 @@ curl http://localhost:8010/api/riders/<rider_id>/offers -H "Authorization: Beare
 Response (`200`):
 ```json
 { "offers": [{ "offer_id": "...", "order_id": "...", "status": "PENDING",
-               "expires_at": "2026-12-26T19:02:43.195Z", "distance_meters": 870.5 }] }
+               "expires_at": "2026-12-26T19:02:43.195Z", "distance_meters": 870.5,
+               "batch_with_order_id": null }] }
 ```
+`batch_with_order_id` is set on a **batched offer**: the rider already has that order and hasn't picked it up yet, and this one's restaurant is close by, so both can be picked up on one trip (see [How dispatch works](#how-dispatch-works)).
 ```bash
 # Accept: the order is now this rider's (order.rider_id is set; status stays READY until PICKED_UP)
 curl -X POST http://localhost:8010/api/riders/<rider_id>/offers/<offer_id>/accept -H "Authorization: Bearer <rider_token>"
@@ -475,11 +481,12 @@ Options: `--orders`, `--riders`, `--restaurants`, `--customers`, `--near LAT LNG
 
 It ends with a summary and four checks, and exits with code `1` if any fails:
 ```
-Tomato simulation: 200 orders, 100 riders (capacity 2), speed x10, took 4m54s
+Tomato simulation: 200 orders, 100 riders (capacity 2), speed x10, took 3m51s
 Orders:    200 placed, 200 delivered, stuck: none
-Assign:    READY -> rider accepted   p50 1.5s  p95 2.5s  max 3.5s  (n=200)
-Delivery:  placed -> delivered       p50 117.8s  p95 197.6s  max 284.8s  (n=200)
+Assign:    READY -> rider accepted   p50 6.9s  p95 11.3s  max 15.0s  (n=200)
+Delivery:  placed -> delivered       p50 112.5s  p95 164.6s  max 179.7s  (n=200)
 Offers:    200 seen, 200 accepted, refused: none, foreign ignored: 0
+Batched:   47 orders joined a rider's trip to a nearby restaurant
 Errors:    none
 Checks:
   [PASS] no order went to two riders
@@ -490,6 +497,7 @@ Checks:
 - **Two riders:** the simulator remembers who got each order; a second successful accept for the same order is a failure.
 - **Capacity:** each rider's orders (accepted, not yet delivered) must never exceed their capacity.
 - **Server agrees:** at the end, each order's `rider_id` from `GET /api/orders/{id}` must be the rider who accepted it.
+- **Batched** counts accepted offers with a `batch_with_order_id`.
 - Times are real seconds. "Foreign" offers are for orders this run didn't place (e.g. left over from an earlier run nearby); they're ignored.
 
 ### Error format
@@ -638,6 +646,7 @@ app/
   dispatch/
     models.py        offers table
     schemas.py       Offer response shapes
+    batching.py      Which busy riders can take an order on the way (detour check)
     service.py       Find a rider, make/accept/reject/expire offers (race-safe)
     router.py        /api/riders/{id}/offers endpoints
   tracking/
@@ -703,6 +712,13 @@ restaurant marks READY ──► job dispatch:<order> ──► worker: nearest 
 4. **Accepting** locks the order, then in one transaction: marks the offer `ACCEPTED` only if it's still pending and unexpired (`UPDATE ... WHERE status='PENDING' AND expires_at > now()`), raises the rider's `active_load` only if below capacity, and sets `orders.rider_id` only if still empty. If any step matches nothing, everything rolls back and the rider gets a `409`. So twenty riders accepting at once produce exactly one winner, and a rider can never exceed capacity (a database check constraint, `active_load <= capacity`, guarantees it too).
 5. **Releasing:** `DELIVERED` or `CANCELLED` lowers the rider's `active_load` by one; `CANCELLED` also withdraws the open offer.
 6. **Locks are always taken in the same order** (order, then rider, then offer), so two transactions can't deadlock each other.
+
+**Batching** (`BATCHING_ENABLED=true`): two orders on one route for one rider. When choosing a rider, dispatch first looks for a rider who:
+- holds exactly one order and hasn't picked it up yet (still heading to its restaurant), with room for one more and no open offer
+- is heading to a restaurant within `BATCH_PICKUP_METERS` (500 m) of this order's restaurant
+- would ride at most `BATCH_MAX_DETOUR_METERS` (1.5 km) more: straight-line trip `rider → restaurant 1 → restaurant 2 → both customers (shorter order)` minus `rider → restaurant 1 → customer 1`
+
+The smallest detour is asked first, with `batch_with_order_id` on the offer. If nobody matches, the order goes to the nearest **idle** rider (no orders, no open offer). Riders who are busy and don't match aren't asked, so their current customer isn't delayed by an unrelated detour. All of this is checked again inside the locked offer transaction. With `BATCHING_ENABLED=false`, dispatch picks the nearest rider with room, as before.
 
 ### How live tracking works
 Nothing polls the database. Changes are pushed through Redis Pub/Sub, so they reach viewers on any API instance instantly:
@@ -796,6 +812,10 @@ Current known limitations (updated as modules are built):
 **Dispatch**
 - **Nearest by straight-line distance,** not road distance or travel time.
 - **One rider asked at a time.** With many riders declining or ignoring offers, an order can take several 30 s rounds to be taken.
+- **Batching makes busy times slower to assign.** Busy riders only get orders that fit their trip, so when most riders hold one order, other orders wait for an idle rider (usually the next retry, 10 s). In the 200-order simulation, READY → accepted went from 1.5 s to 6.9 s (median), while delivery got faster (p95 198 s → 165 s).
+- **Batches are planned in straight lines** and only for the first pickup: no second batch once the rider has picked up, no batches of three.
+- **The ETA ignores the batch.** A batched order's ETA is rider → its restaurant → its customer, without the other stop.
+- **A rider can pick up their first order while a batch offer is being made** (that status change doesn't lock the rider). They then get an offer that no longer saves a trip; accepting it is still within capacity.
 - **Orders wait forever** if no rider is ever free within 8 km; there is no automatic cancel or customer notice yet.
 - **No rider-side "unassign".** Once accepted, only an admin can cancel (`READY → CANCELLED`); the rider can't hand the order back.
 - **A stopped worker means no dispatch.** Orders stay `READY` until a worker runs again; the safety net then picks them up.

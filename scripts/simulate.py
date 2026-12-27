@@ -111,6 +111,7 @@ class Report:
     stuck: Counter = field(default_factory=Counter)  # final status of undelivered orders
     offers_seen: set = field(default_factory=set)
     offers_accepted: int = 0
+    batched: int = 0  # accepted offers that joined an order the rider already had
     accept_refused: Counter = field(default_factory=Counter)  # error code -> count
     foreign_offers: int = 0  # offers for orders this run didn't place (ignored)
     errors: Counter = field(default_factory=Counter)  # unexpected responses
@@ -350,6 +351,8 @@ class Simulation:
             if response.status_code == 409:
                 self.report.accept_refused[error_code(response)] += 1
                 continue
+            if offer.get("batch_with_order_id"):
+                self.report.batched += 1
             self.accepted(rider, order)
 
     def accepted(self, rider: SimRider, order: SimOrder) -> None:
@@ -441,6 +444,7 @@ def print_summary(cfg: SimConfig, report: Report) -> None:
     print(f"Delivery:  placed -> delivered       {timing(report.delivery_seconds)}")
     print(f"Offers:    {len(report.offers_seen)} seen, {report.offers_accepted} accepted, "
           f"refused: {refused}, foreign ignored: {report.foreign_offers}")
+    print(f"Batched:   {report.batched} orders joined a rider's trip to a nearby restaurant")
     errors = ", ".join(f"{k} x{n}" for k, n in report.errors.most_common()) or "none"
     print(f"Errors:    {errors}")
     print("Checks:")

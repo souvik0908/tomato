@@ -211,7 +211,7 @@ tests/              # unit + integration (dispatch races)
 - [x] `scripts/simulate.py`: 200 orders, 100 riders moving with pings every 5s, auto-accept, summary stats and checks (full run: 200/200 delivered, all checks pass)
 
 ### Phase 9 — Bonus
-- [ ] Batching: offer a second order to a rider already carrying one if the pickup is near and the drop is roughly on route (capacity permitting)
+- [x] Batching: offer a second order to a rider already carrying one if the pickup is near and the drop is roughly on route (capacity permitting); `offers.batch_with_order_id` (migration `607fde2860eb`); simulator counts batched orders
 - [ ] Surge: demand/supply ratio per zone widens the radius, raises the ETA factor and prioritises lower-load riders
 - [x] Rate limiting (Redis fixed-window middleware per token/IP), with separate groups for pings, support, login/register
 

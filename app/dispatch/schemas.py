@@ -14,6 +14,9 @@ class OfferOut(BaseModel):
     status: OfferStatus
     expires_at: datetime = Field(description="Accept before this time")
     distance_meters: float = Field(description="Rider's distance to the restaurant when offered")
+    batch_with_order_id: uuid.UUID | None = Field(
+        description="Batched offer: the order you already have; pick both up on one trip"
+    )
 
 
 class OffersList(BaseModel):
@@ -27,4 +30,5 @@ def offer_out(offer: Offer) -> OfferOut:
         status=offer.status,
         expires_at=offer.expires_at,
         distance_meters=round(offer.distance_meters, 1),
+        batch_with_order_id=offer.batch_with_order_id,
     )

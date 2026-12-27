@@ -47,6 +47,12 @@ class Settings(BaseSettings):
     # How often READY orders still without a rider are dispatched again.
     # Must divide 60 (it's also the schedule of the job that does it).
     dispatch_retry_seconds: int
+    # Batching: a rider still heading to their (only) order's restaurant may get
+    # a second order whose restaurant is within BATCH_PICKUP_METERS of it, if it
+    # adds at most BATCH_MAX_DETOUR_METERS to their trip. Off = plain nearest rider.
+    batching_enabled: bool
+    batch_pickup_meters: float = Field(gt=0)
+    batch_max_detour_meters: float = Field(ge=0)
     # Run the queue worker inside the API process (for hosts without separate
     # worker services, e.g. Render's free tier) instead of as its own process.
     run_worker_in_api: bool

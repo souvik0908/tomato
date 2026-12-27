@@ -54,6 +54,10 @@ class Offer(Base):
     round: Mapped[int] = mapped_column(Integer, default=1)
     # Rider's distance to the restaurant when offered.
     distance_meters: Mapped[float] = mapped_column(Float)
+    # Batching: the order the rider already has, to be picked up on the same trip.
+    batch_with_order_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("orders.id", ondelete="SET NULL")
+    )
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     responded_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))

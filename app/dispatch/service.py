@@ -3,9 +3,13 @@ Dispatch (M4): offering READY orders to riders, and riders accepting them.
 
 Flow:
 1. An order becomes READY -> a dispatch job is queued (never done in the request).
-2. dispatch_order searches around the restaurant (3 km, then 5 km, then 8 km by
-   default) for online riders, nearest first, and offers the order to the first
-   one who is free (active orders + pending offers < capacity).
+2. dispatch_order picks a rider:
+   - with batching on: first a rider who can take it on the way (see
+     app/dispatch/batching.py), smallest detour first; otherwise the nearest
+     IDLE rider (no orders, no open offer) around the restaurant (3 km, then
+     5 km, then 8 km by default). Busy riders without a batch match are skipped.
+   - with batching off: the nearest rider with room (active orders + pending
+     offers < capacity), searching the same radii.
 3. The rider has OFFER_TIMEOUT_SECONDS to accept. If they reject, or the time
    runs out, the order is offered to the next rider. Riders who already had it
    this round are skipped; when everyone has been tried, a new round starts.
@@ -33,6 +37,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.auth.models import Restaurant, Rider
 from app.config import settings
+from app.dispatch.batching import find_batch_matches
 from app.dispatch.models import Offer, OfferStatus
 from app.errors import AppError
 from app.orders.models import Order
@@ -71,7 +76,10 @@ async def dispatch_order(session: AsyncSession, order_id: uuid.UUID) -> Offer | 
 
     row = (
         await session.execute(
-            select(Order.status, Order.rider_id, Restaurant.lat, Restaurant.lng)
+            select(
+                Order.status, Order.rider_id, Order.delivery_lat, Order.delivery_lng,
+                Restaurant.lat, Restaurant.lng,
+            )
             .join(Restaurant, Restaurant.id == Order.restaurant_id)
             .where(Order.id == order_id)
         )
@@ -89,11 +97,11 @@ async def dispatch_order(session: AsyncSession, order_id: uuid.UUID) -> Offer | 
     current_round = max((r.round for r in past), default=1)
     tried = {r.rider_id for r in past if r.round == current_round}
 
-    pickup = (row.lat, row.lng)
-    offer = await _offer_to_nearest(session, order_id, *pickup, current_round, tried)
+    pickup, drop = (row.lat, row.lng), (row.delivery_lat, row.delivery_lng)
+    offer = await _offer_to_best(session, order_id, pickup, drop, current_round, tried)
     if offer is None and tried:
         # Everyone free in range has had it this round: start a new round.
-        offer = await _offer_to_nearest(session, order_id, *pickup, current_round + 1, set())
+        offer = await _offer_to_best(session, order_id, pickup, drop, current_round + 1, set())
     if offer is not None:
         await enqueue_offer_expiry(offer.id, offer.expires_at)
     return offer
@@ -107,33 +115,50 @@ async def _has_pending_offer(session: AsyncSession, order_id: uuid.UUID) -> bool
     )
 
 
-async def _offer_to_nearest(
+async def _offer_to_best(
     session: AsyncSession,
     order_id: uuid.UUID,
-    lat: float,
-    lng: float,
+    pickup: tuple[float, float],
+    drop: tuple[float, float],
     round_no: int,
     skip: set[uuid.UUID],
 ) -> Offer | None:
-    """Tries online riders nearest first, widening the radius step by step."""
+    """Tries batch matches first (if batching is on), then riders nearest first,
+    widening the radius step by step."""
     checked = set(skip)
-    for radius in settings.dispatch_radii_meters:
-        for candidate in await find_online_riders_near(lat, lng, radius):
-            if candidate.rider_id in checked:
-                continue
-            checked.add(candidate.rider_id)
-            attempt, offer = await _try_offer(session, order_id, candidate, round_no)
-            if attempt is _Attempt.OFFERED:
+
+    async def try_rider(rider: NearbyRider, batch_with: uuid.UUID | None = None):
+        """Returns (stop, offer): stop once offered, or once the order is gone."""
+        if rider.rider_id in checked:
+            return False, None
+        checked.add(rider.rider_id)
+        attempt, offer = await _try_offer(session, order_id, rider, round_no, batch_with)
+        return attempt is not _Attempt.RIDER_BUSY, offer
+
+    if settings.batching_enabled:
+        for match in await find_batch_matches(session, order_id, pickup, drop):
+            rider = NearbyRider(match.rider_id, match.distance_meters)
+            stop, offer = await try_rider(rider, match.held_order_id)
+            if stop:
                 return offer
-            if attempt is _Attempt.ORDER_GONE:
-                return None
+
+    for radius in settings.dispatch_radii_meters:
+        for rider in await find_online_riders_near(*pickup, radius):
+            stop, offer = await try_rider(rider)
+            if stop:
+                return offer
     return None
 
 
 async def _try_offer(
-    session: AsyncSession, order_id: uuid.UUID, candidate: NearbyRider, round_no: int
+    session: AsyncSession,
+    order_id: uuid.UUID,
+    candidate: NearbyRider,
+    round_no: int,
+    batch_with: uuid.UUID | None = None,
 ) -> tuple[_Attempt, Offer | None]:
-    """Creates an offer for one rider, in one transaction, if they are free."""
+    """Creates an offer for one rider, in one transaction, if they are free.
+    `batch_with`: the order they hold, when this is a batched offer."""
     try:
         # Lock the order: it can't be cancelled or assigned while we offer it.
         order = await session.scalar(select(Order).where(Order.id == order_id).with_for_update())
@@ -156,7 +181,9 @@ async def _try_offer(
                 Offer.expires_at > func.now(),
             )
         )
-        if rider.active_load + pending >= rider.capacity:
+        if rider.active_load + pending >= rider.capacity or not await _fits(
+            session, rider, pending, batch_with
+        ):
             await session.rollback()
             return _Attempt.RIDER_BUSY, None
 
@@ -169,6 +196,7 @@ async def _try_offer(
             status=OfferStatus.PENDING,
             round=round_no,
             distance_meters=candidate.distance_meters,
+            batch_with_order_id=batch_with,
             created_at=db_now,
             expires_at=db_now + timedelta(seconds=settings.offer_timeout_seconds),
         )
@@ -179,6 +207,26 @@ async def _try_offer(
         # Another worker created a pending offer for this order first.
         await session.rollback()
         return _Attempt.ORDER_GONE, None
+
+
+async def _fits(
+    session: AsyncSession, rider: Rider, pending: int, batch_with: uuid.UUID | None
+) -> bool:
+    """With batching on, re-checked under the rider's lock: a batch rider still
+    holds just that one order, not picked up; anyone else must be idle."""
+    if not settings.batching_enabled:
+        return True
+    if pending:
+        return False
+    if batch_with is None:
+        return rider.active_load == 0
+    return rider.active_load == 1 and await session.scalar(
+        select(exists().where(
+            Order.id == batch_with,
+            Order.rider_id == rider.id,
+            Order.status == OrderStatus.READY,
+        ))
+    )
 
 
 # ---------- Rider actions ----------
