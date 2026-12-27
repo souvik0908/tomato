@@ -702,6 +702,12 @@ docker run -p 8011:10000 --env-file .env -e PORT=10000 \
 
 ---
 
+## AI usage log
+
+The full conversation used to build this project is in [`tomato_chats.md`](tomato_chats.md). The two API keys that were pasted in chat have been removed from that file.
+
+---
+
 ## Limitations
 
 See [Limitations in ARCHITECTURE.md](ARCHITECTURE.md#limitations).
