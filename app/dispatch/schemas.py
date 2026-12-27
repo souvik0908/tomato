@@ -17,6 +17,9 @@ class OfferOut(BaseModel):
     batch_with_order_id: uuid.UUID | None = Field(
         description="Batched offer: the order you already have; pick both up on one trip"
     )
+    surge: bool = Field(
+        description="The area is busy and nobody nearer was free, so it's offered further out"
+    )
 
 
 class OffersList(BaseModel):
@@ -31,4 +34,5 @@ def offer_out(offer: Offer) -> OfferOut:
         expires_at=offer.expires_at,
         distance_meters=round(offer.distance_meters, 1),
         batch_with_order_id=offer.batch_with_order_id,
+        surge=offer.surge,
     )

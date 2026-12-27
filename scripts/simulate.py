@@ -6,7 +6,8 @@ It plays every role against a running server, using only the public API:
 - customers place orders, spread over --ramp seconds, and pay through the
   signed payment webhook (acting as the payment provider)
 - restaurants accept each order, "cook" it, and mark it READY
-- riders ping their location every --ping-seconds (5, like real riders), look
+- riders start anywhere within --rider-area of --near, then
+  ping their location every --ping-seconds (5, like real riders), look
   for offers and accept every one, ride to the restaurant, mark the order
   PICKED_UP, ride to the customer and mark it DELIVERED. Idle riders wander.
 
@@ -72,6 +73,7 @@ class SimConfig:
     rider_kmh: float = 20.0
     cook_minutes: tuple[float, float] = (5.0, 15.0)
     delivery_meters: float = 3000.0  # customers live within this of the restaurant
+    rider_area_meters: float = 2000.0  # riders start and wander within this of `near`
     timeout_seconds: float = 900.0
 
 
@@ -112,6 +114,7 @@ class Report:
     offers_seen: set = field(default_factory=set)
     offers_accepted: int = 0
     batched: int = 0  # accepted offers that joined an order the rider already had
+    surge: int = 0  # accepted offers that reached the rider through the surge radius
     accept_refused: Counter = field(default_factory=Counter)  # error code -> count
     foreign_offers: int = 0  # offers for orders this run didn't place (ignored)
     errors: Counter = field(default_factory=Counter)  # unexpected responses
@@ -228,7 +231,9 @@ class Simulation:
         self.restaurants = actors["restaurants"]
         self.customers = actors["customers"]
         self.riders = [
-            SimRider(r["id"], r["token"], r["capacity"], (r["lat"], r["lng"]))
+            # Each rider starts at a random spot in the rider area (sent with their first ping).
+            SimRider(r["id"], r["token"], r["capacity"],
+                     point_near(cfg.near, cfg.rider_area_meters))
             for r in actors["riders"]
         ]
 
@@ -313,7 +318,7 @@ class Simulation:
         if stops:
             return min(stops, key=lambda stop: distance(rider.position, stop))
         if rider.wander_to is None or distance(rider.position, rider.wander_to) < ARRIVED_METERS:
-            rider.wander_to = point_near(self.cfg.near, 2000)
+            rider.wander_to = point_near(self.cfg.near, self.cfg.rider_area_meters)
         return rider.wander_to
 
     async def handle_arrivals(self, rider: SimRider) -> None:
@@ -353,6 +358,8 @@ class Simulation:
                 continue
             if offer.get("batch_with_order_id"):
                 self.report.batched += 1
+            if offer.get("surge"):
+                self.report.surge += 1
             self.accepted(rider, order)
 
     def accepted(self, rider: SimRider, order: SimOrder) -> None:
@@ -445,6 +452,7 @@ def print_summary(cfg: SimConfig, report: Report) -> None:
     print(f"Offers:    {len(report.offers_seen)} seen, {report.offers_accepted} accepted, "
           f"refused: {refused}, foreign ignored: {report.foreign_offers}")
     print(f"Batched:   {report.batched} orders joined a rider's trip to a nearby restaurant")
+    print(f"Surge:     {report.surge} orders reached a rider through the surge radius")
     errors = ", ".join(f"{k} x{n}" for k, n in report.errors.most_common()) or "none"
     print(f"Errors:    {errors}")
     print("Checks:")
@@ -477,6 +485,9 @@ def parse_args() -> SimConfig:
     p.add_argument("--customers", type=int, default=d.customers)
     p.add_argument("--near", type=float, nargs=2, default=d.near, metavar=("LAT", "LNG"))
     p.add_argument("--capacity", type=int, default=d.capacity)
+    p.add_argument("--rider-area", type=float, default=d.rider_area_meters,
+                   help="meters from --near within which riders start and wander "
+                        "(e.g. 12000 to have riders beyond the normal 8 km search, for surge)")
     p.add_argument("--speed", type=float, default=d.speed,
                    help="riders move and kitchens cook this many times faster than real life")
     p.add_argument("--ramp", type=float, default=d.ramp_seconds,
@@ -491,7 +502,8 @@ def parse_args() -> SimConfig:
     return SimConfig(
         base_url=a.base_url.rstrip("/"), webhook_secret=a.webhook_secret, orders=a.orders,
         riders=a.riders, restaurants=a.restaurants, customers=a.customers, near=tuple(a.near),
-        capacity=a.capacity, speed=a.speed, ramp_seconds=a.ramp, ping_seconds=a.ping_seconds,
+        capacity=a.capacity, rider_area_meters=a.rider_area, speed=a.speed, ramp_seconds=a.ramp,
+        ping_seconds=a.ping_seconds,
         poll_seconds=a.poll_seconds, timeout_seconds=a.timeout,
     )
 

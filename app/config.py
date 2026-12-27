@@ -53,6 +53,13 @@ class Settings(BaseSettings):
     batching_enabled: bool
     batch_pickup_meters: float = Field(gt=0)
     batch_max_detour_meters: float = Field(ge=0)
+    # Surge: an area within SURGE_AREA_METERS of a restaurant is surging when its
+    # waiting READY orders >= SURGE_RATIO x its idle online riders. Then, if
+    # nobody is found in the normal radii, SURGE_EXTRA_RADIUS_METERS is searched too.
+    surge_enabled: bool
+    surge_area_meters: float = Field(gt=0)
+    surge_ratio: float = Field(gt=0)
+    surge_extra_radius_meters: float = Field(gt=0)
     # Run the queue worker inside the API process (for hosts without separate
     # worker services, e.g. Render's free tier) instead of as its own process.
     run_worker_in_api: bool

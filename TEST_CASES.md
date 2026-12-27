@@ -321,6 +321,7 @@ Rate limiting stays on in every test (an autouse fixture sets limits no test rea
 | U9.1 | `rule_for` | login, register, refresh, ping, offers, support ask, admin, orders, track, webhook, eval, /health, /docs, /openapi.json | `auth` (per IP) / `pings` / `support` / `general`; webhook, eval and non-`/api` paths not limited | Rate limiting |
 | U9.2 | `caller` | valid token in header; in `?token=`; none; bad token; expired token; valid token on an auth rule; no client | `user:<id>` twice, then `ip:<address>` ×4, `ip:unknown` | Rate limiting |
 | U9.3 | `detour_meters` | rider 300 m before restaurant R, customer 1 at 1 km; customer 2 at the same spot / 200 m further / 3 km the other way; restaurant 2 400 m on with customer 2 before customer 1 | 0; 200; 4000 (best drop order); 0 | Batching |
+| U9.4 | `Surge.surging` | waiting/free: 0/0, 1/0, 2/2, 3/2, 4/3, 5/3 | False, True, False, True, False, True (needs waiting > 0 and waiting ≥ 1.5 × free) | Surge |
 
 ### Integration test cases
 
@@ -345,3 +346,12 @@ Batching tests use the default limits (500 m pickup, 1.5 km detour) and one layo
 | I9.12 | Busy, no match | B offline; order 2 with a big detour | dispatch; then with batching off | nobody (`None`); then A (nearest with room), not batched | Batching, config |
 | I9.13 | Open offer | only A online; A has an unanswered offer for order 1 | dispatch order 2; A accepts order 1; dispatch again | nobody; then a batched offer to A | Batching |
 | I9.14 | Batch rider offline | A silent for 2 min | dispatch order 2 | offer to B | Batching |
+
+Surge tests use the default settings (3 km area, ratio 1.5, 13 km surge radius). I5.3 and I5.10 switch surge off, since they check that a rider 9 km away isn't reached by the normal radii.
+
+| ID | Scenario | Setup | Steps | Expected | Covers |
+|---|---|---|---|---|---|
+| I9.15 | Far rider via surge | one rider 10 km from the restaurant, nobody nearer | dispatch | offer to that rider with `surge: true` (also in the offers list) | Surge |
+| I9.16 | No surge when riders are near | a near rider and a far one (10 km); near rider rejects the first offer | dispatch round 2; then with surge off | offer goes back to the near rider, not surge; with surge off the far rider is never asked | Surge, config |
+| I9.17 | Beyond the surge radius | one rider 15 km away | dispatch | nobody (`None`) | Surge |
+| I9.18 | Counting | within 3 km: 3 READY unassigned orders, 2 idle riders, a busy rider, a rider with an open offer, an offline rider, an order with a rider; outside: an idle rider 5 km away, an order 4 km away | `measure_surge` | waiting 3, free 2, surging | Surge |

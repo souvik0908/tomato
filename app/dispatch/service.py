@@ -10,6 +10,8 @@ Flow:
      5 km, then 8 km by default). Busy riders without a batch match are skipped.
    - with batching off: the nearest rider with room (active orders + pending
      offers < capacity), searching the same radii.
+   - nobody found and the area is surging (more waiting orders than free
+     riders, see app/dispatch/surge.py): also search SURGE_EXTRA_RADIUS_METERS.
 3. The rider has OFFER_TIMEOUT_SECONDS to accept. If they reject, or the time
    runs out, the order is offered to the next rider. Riders who already had it
    this round are skipped; when everyone has been tried, a new round starts.
@@ -39,6 +41,7 @@ from app.auth.models import Restaurant, Rider
 from app.config import settings
 from app.dispatch.batching import find_batch_matches
 from app.dispatch.models import Offer, OfferStatus
+from app.dispatch.surge import measure_surge
 from app.errors import AppError
 from app.orders.models import Order
 from app.orders.state_machine import OrderStatus
@@ -124,15 +127,15 @@ async def _offer_to_best(
     skip: set[uuid.UUID],
 ) -> Offer | None:
     """Tries batch matches first (if batching is on), then riders nearest first,
-    widening the radius step by step."""
+    widening the radius step by step, then the surge radius if the area is surging."""
     checked = set(skip)
 
-    async def try_rider(rider: NearbyRider, batch_with: uuid.UUID | None = None):
+    async def try_rider(rider: NearbyRider, batch_with: uuid.UUID | None = None, surge=False):
         """Returns (stop, offer): stop once offered, or once the order is gone."""
         if rider.rider_id in checked:
             return False, None
         checked.add(rider.rider_id)
-        attempt, offer = await _try_offer(session, order_id, rider, round_no, batch_with)
+        attempt, offer = await _try_offer(session, order_id, rider, round_no, batch_with, surge)
         return attempt is not _Attempt.RIDER_BUSY, offer
 
     if settings.batching_enabled:
@@ -147,6 +150,13 @@ async def _offer_to_best(
             stop, offer = await try_rider(rider)
             if stop:
                 return offer
+
+    # Nobody in the normal radii. In a surging area, look further out.
+    if settings.surge_enabled and (await measure_surge(session, pickup)).surging:
+        for rider in await find_online_riders_near(*pickup, settings.surge_extra_radius_meters):
+            stop, offer = await try_rider(rider, surge=True)
+            if stop:
+                return offer
     return None
 
 
@@ -156,9 +166,11 @@ async def _try_offer(
     candidate: NearbyRider,
     round_no: int,
     batch_with: uuid.UUID | None = None,
+    surge: bool = False,
 ) -> tuple[_Attempt, Offer | None]:
     """Creates an offer for one rider, in one transaction, if they are free.
-    `batch_with`: the order they hold, when this is a batched offer."""
+    `batch_with`: the order they hold, when this is a batched offer.
+    `surge`: the rider was found through the surge radius."""
     try:
         # Lock the order: it can't be cancelled or assigned while we offer it.
         order = await session.scalar(select(Order).where(Order.id == order_id).with_for_update())
@@ -197,6 +209,7 @@ async def _try_offer(
             round=round_no,
             distance_meters=candidate.distance_meters,
             batch_with_order_id=batch_with,
+            surge=surge,
             created_at=db_now,
             expires_at=db_now + timedelta(seconds=settings.offer_timeout_seconds),
         )

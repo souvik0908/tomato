@@ -77,6 +77,7 @@
   - Rate limiting: Redis fixed one-minute windows, per user from the access token (per IP without one). Separate groups: general 300/min, location pings 30/min, support ask 10/min, login/register 20/min per IP. Not limited: payment webhook, eval hook, /docs, /health. `429 RATE_LIMITED` with `Retry-After` and `X-RateLimit-*` headers. Redis down: let requests through. `RATE_LIMIT_ENABLED` switch. Plain ASGI middleware, so SSE streams pass through.
   - Batching: a rider still heading to pick up their first order may get a second if its restaurant is within `BATCH_PICKUP_METERS` (500) of the first and its drop adds at most `BATCH_MAX_DETOUR_METERS` (1500). Order of choice: a rider with a matching batch, then the nearest idle rider; busy riders without a match aren't offered.
   - Surge: at dispatch, READY orders waiting within 3 km of the restaurant ÷ free online riders within 3 km; at `SURGE_RATIO` (1.5) or more, one extra wider radius is searched. No other effects.
+    - Decided: "free" means idle (online, no orders, no open offer). Measured only after the normal radii (3/5/8 km) find nobody. Surge radius 13 km (`SURGE_EXTRA_RADIUS_METERS`), same batching/idle rules. Visible as `surge: true` on the offer; the simulator counts it and gets `--rider-area` so riders can start beyond 8 km.
 - Validation errors return `422` (FastAPI default) with code `VALIDATION_ERROR`.
 
 ## Proposed stack
@@ -212,7 +213,7 @@ tests/              # unit + integration (dispatch races)
 
 ### Phase 9 — Bonus
 - [x] Batching: offer a second order to a rider already carrying one if the pickup is near and the drop is roughly on route (capacity permitting); `offers.batch_with_order_id` (migration `607fde2860eb`); simulator counts batched orders
-- [ ] Surge: demand/supply ratio per zone widens the radius, raises the ETA factor and prioritises lower-load riders
+- [x] Surge: when the normal radii find nobody and waiting orders ≥ 1.5 × idle riders within 3 km of the restaurant, search up to 13 km; `offers.surge` flag (migration `2b75ed2f476f`); simulator `--rider-area` and surge count (100 orders, 30 riders over 12 km: 6 surge offers, all delivered)
 - [x] Rate limiting (Redis fixed-window middleware per token/IP), with separate groups for pings, support, login/register
 
 ### Phase 10 — Docs & deploy

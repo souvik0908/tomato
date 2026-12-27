@@ -146,7 +146,8 @@ async def test_nearest_free_rider_gets_the_offer(client, scene):  # I5.2
     assert await job_queued(f"expire:{offer.id}")
 
 
-async def test_widening_radius(client, scene):  # I5.3
+async def test_widening_radius(client, scene, monkeypatch):  # I5.3
+    monkeypatch.setattr(settings, "surge_enabled", False)  # surge would reach the 9 km rider
     actors = await scene(riders=1)
     await place(actors, 4000)
     offer = await dispatch(await ready_order(client, actors))
@@ -261,7 +262,8 @@ async def test_new_round_after_everyone_tried(client, scene):  # I5.9
     assert (first.round, second.round) == (1, 2)
 
 
-async def test_nobody_free_then_a_rider_appears(client, scene):  # I5.10
+async def test_nobody_free_then_a_rider_appears(client, scene, monkeypatch):  # I5.10
+    monkeypatch.setattr(settings, "surge_enabled", False)  # surge would reach the 9 km rider
     actors = await scene(riders=1)
     await place(actors, 9000)
     order_id = await ready_order(client, actors)
