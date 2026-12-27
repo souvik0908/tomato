@@ -7,7 +7,7 @@ worker would, so each test controls when they run. I5.17 runs a real worker.
 import asyncio
 import time
 import uuid
-from datetime import UTC, datetime, timedelta
+from datetime import datetime, timedelta
 
 import pytest
 from sqlalchemy import func, select, update
@@ -139,9 +139,9 @@ async def test_nearest_free_rider_gets_the_offer(client, scene):  # I5.2
     assert offer.rider_id == rider_id(near)
     listed = await offers_of(client, near)
     assert [(o["offer_id"], o["order_id"]) for o in listed] == [(str(offer.id), order_id)]
-    expires = datetime.fromisoformat(listed[0]["expires_at"])
-    seconds_left = (expires - datetime.now(UTC)).total_seconds()
-    assert settings.offer_timeout_seconds - 5 < seconds_left <= settings.offer_timeout_seconds
+    # Both times come from the database clock (which may differ slightly from ours).
+    assert datetime.fromisoformat(listed[0]["expires_at"]) == offer.expires_at
+    assert offer.expires_at - offer.created_at == timedelta(seconds=settings.offer_timeout_seconds)
     assert await offers_of(client, mid) == [] and await offers_of(client, far) == []
     assert await job_queued(f"expire:{offer.id}")
 

@@ -4,7 +4,7 @@ Backend for a food delivery service handling about 50,000 orders a day in one ci
 
 The full brief is in [`REQUIREMENTS.md`](REQUIREMENTS.md), and the build plan and checklist are in [`PLAN.md`](PLAN.md).
 
-> **Status:** Phase 0 (setup), Phase 1 (auth, roles, eval hook), Phase 2 (menus, orders, state machine), Phase 3 (payment webhook), Phase 4 (rider locations), Phase 5 (dispatch) and Phase 6 (live tracking) are done. The other features are added module by module; see [Feature status](#feature-status).
+> **Status:** Phase 0 (setup), Phase 1 (auth, roles, eval hook), Phase 2 (menus, orders, state machine), Phase 3 (payment webhook), Phase 4 (rider locations), Phase 5 (dispatch), Phase 6 (live tracking) and Phase 7 (AI support) are done. The other features are added module by module; see [Feature status](#feature-status).
 
 ---
 
@@ -21,7 +21,7 @@ The full brief is in [`REQUIREMENTS.md`](REQUIREMENTS.md), and the build plan an
 | Rider location pings, offline after 60s | M3 | Done |
 | Queue-driven dispatch, 30s offers, race safety | M4 | Done |
 | Live tracking over SSE with ETA | M5 | Done |
-| AI support + delay classification | M7 | Not started |
+| AI support + delay classification | M7 | Done |
 | Dispatch race tests, simulator | G1, G2 | Not started |
 | Batching, surge, rate limiting | Bonus | Not started |
 
@@ -33,6 +33,7 @@ The full brief is in [`REQUIREMENTS.md`](REQUIREMENTS.md), and the build plan an
 - **PostgreSQL** via SQLAlchemy (async) and **Alembic** migrations: accounts, orders, offers, payments
 - **Redis**: rider locations, presence, and realtime messages
 - **arq** (job queue on Redis): the dispatch worker
+- **OpenAI SDK** (any OpenAI-compatible chat API, with tool calling): AI support
 - **JWT** access tokens (PyJWT) and **Argon2** password hashing
 - **uv** for dependencies, **pytest** for tests, **ruff** for linting
 - **Docker Compose** for local Postgres and Redis
@@ -77,6 +78,18 @@ Every setting is required. The app refuses to start and names any missing variab
 | `ETA_SPEED_KMH` | Average rider speed used for the ETA | `20` |
 | `ETA_ROAD_FACTOR` | Straight-line distance is multiplied by this, since roads aren't straight (at least 1) | `1.3` |
 | `TRACK_HEARTBEAT_SECONDS` | An idle tracking stream sends a heartbeat this often, so proxies keep it open | `15` |
+| `OPENAI_API_KEY` | Key for the LLM behind AI support. **Empty = no LLM**: answers come from templates (same facts) | your key, or empty |
+| `OPENAI_BASE_URL` | Any OpenAI-compatible API | `https://api.openai.com/v1` |
+| `OPENAI_MODEL` | Chat model (must support tool calling) | `gpt-4o-mini` |
+| `LLM_TIMEOUT_SECONDS` | Give up on one LLM call after this long (then use the template) | `15` |
+| `SUPPORT_MAX_TOOL_ROUNDS` | Most tool-calling rounds per question before using the template | `4` |
+| `SUPPORT_MAX_HISTORY` | Most earlier conversation messages a client may send | `10` |
+| `DELAY_PAYMENT_MINUTES` | An unpaid order is late after this | `10` |
+| `DELAY_ACCEPT_MINUTES` | A paid order not accepted by the restaurant is late after this | `5` |
+| `DELAY_COOKING_MINUTES` | An accepted order not READY is late after this | `20` |
+| `DELAY_ASSIGN_MINUTES` | A READY order without a rider is late after this | `5` |
+| `DELAY_PICKUP_MINUTES` | An assigned order not picked up is late after this | `10` |
+| `DELAY_DELIVERY_SLACK_MINUTES` | A picked-up order is late after its trip ETA plus this | `10` |
 | `EVAL_ENABLED` | Turns on the `POST /api/eval/actors` test hook | `true` for local testing, `false` in real production |
 | `EVAL_TOKEN_MINUTES` | Lifetime of access tokens handed out by the eval hook | `1440` (24 hours) |
 | `EVAL_SPREAD_METERS` | Eval restaurants are placed randomly within this distance of `near` | `2000` |
@@ -380,6 +393,61 @@ data: {"order_id": "...", "status": "DELIVERED", "rider_id": "...", "eta_seconds
 - **End:** after `DELIVERED` or `CANCELLED`, the final `status` event is sent and the server closes the stream. Tracking a finished order returns one snapshot and closes.
 - **Reconnecting** (e.g. after a network drop; `EventSource` does it automatically) starts again with a fresh snapshot, so nothing needs replaying.
 
+### AI support
+`POST /api/support/ask` answers questions like "where is my order?" and "why is it late?" about one order, using only real data. Anyone who can view the order may ask (its customer, restaurant, assigned rider, admin); others get `404`.
+```bash
+curl -X POST http://localhost:8010/api/support/ask -H "Authorization: Bearer <customer_token>" \
+  -H "Content-Type: application/json" -d '{
+    "order_id": "<order_id>",
+    "question": "Why is it taking so long?",
+    "history": [
+      {"role": "user", "content": "Where is my order?"},
+      {"role": "assistant", "content": "The restaurant is preparing your order."}
+    ]
+  }'
+```
+Response (`200`):
+```json
+{
+  "answer": "The restaurant is taking longer than usual to prepare the food. Biryani House is preparing your order.",
+  "answered_by": "fallback",
+  "order_id": "...",
+  "status": "ACCEPTED",
+  "eta_seconds": null,
+  "delay": { "late": true, "reason": "KITCHEN_SLOW", "stage": "cooking",
+             "minutes_in_stage": 26.5, "limit_minutes": 20.0 },
+  "tools_used": ["get_order_status", "get_rider_location", "classify_delay"]
+}
+```
+- `answer` is for people. `status`, `eta_seconds` and `delay` always come straight from the server's data, so apps can rely on them whatever the wording.
+- `answered_by` is `llm`, or `fallback` when a templated answer was used: no `OPENAI_API_KEY`, the LLM failed or timed out, or its answer didn't pass the fact check.
+- **Conversation:** send earlier messages in `history`, oldest first (up to 10, each up to 2000 characters; the question up to 1000). Only `user` and `assistant` roles are accepted. Each conversation is about one order.
+- **To use the LLM,** put your key in `OPENAI_API_KEY` (and optionally another OpenAI-compatible `OPENAI_BASE_URL` / `OPENAI_MODEL`) and restart. Tested with Groq: `OPENAI_BASE_URL=https://api.groq.com/openai/v1`, `OPENAI_MODEL=openai/gpt-oss-120b`.
+
+### Late orders (ops)
+Admins see every active order that is late right now, most overdue first:
+```bash
+curl "http://localhost:8010/api/admin/delays?limit=50" -H "Authorization: Bearer <admin_token>"
+curl "http://localhost:8010/api/admin/delays?reason=NO_RIDER_AVAILABLE" -H "Authorization: Bearer <admin_token>"
+```
+```json
+{ "count": 3,
+  "orders": [{ "order_id": "...", "status": "ACCEPTED", "restaurant_id": "...", "rider_id": null,
+               "reason": "KITCHEN_SLOW", "stage": "cooking", "minutes_in_stage": 41.0, "limit_minutes": 20.0 }] }
+```
+An order is late when it has spent longer in its current stage than that stage's limit (set in `.env`):
+
+| Stage | Starts when | Limit | Reason when over it |
+|---|---|---|---|
+| payment | order placed | 10 min | `PAYMENT_PENDING` |
+| restaurant_accept | payment received | 5 min | `RESTAURANT_SLOW_TO_ACCEPT` |
+| cooking | restaurant accepted | 20 min | `KITCHEN_SLOW` |
+| finding_rider | food READY | 5 min | `NO_RIDER_AVAILABLE`, or `RIDER_OFFERS_DECLINED` if riders rejected or let offers expire |
+| pickup | a rider accepted | 10 min | `RIDER_SLOW_TO_PICKUP` |
+| delivery | rider picked up | trip ETA + 10 min | `DELIVERY_SLOW` |
+
+In the pickup and delivery stages, a late order whose rider stopped sending locations gets `RIDER_OFFLINE` instead. Orders within their limit are `ON_TIME` (shown in support answers, not in this list). `count` is the number of late orders before `limit` is applied.
+
 ### Error format
 Every error, from any endpoint, has the same shape:
 ```json
@@ -442,6 +510,8 @@ Every error, from any endpoint, has the same shape:
 | POST | `/api/orders/{order_id}/status` | Depends on the change (see table above) | Move an order to a new status |
 | GET | `/api/orders/{order_id}/track` | Order's customer/restaurant/rider, admin (header or `?token=`) | Live tracking stream (SSE) |
 | POST | `/api/payments/webhook` | Signed (`X-Signature`) | Payment provider events |
+| POST | `/api/support/ask` | Order's customer/restaurant/rider, admin | Ask about an order (AI support) |
+| GET | `/api/admin/delays` | Admin | Late orders right now, with reasons |
 | POST | `/api/riders/{rider_id}/location` | That rider | Send current location (every 5 s) |
 | GET | `/api/riders/{rider_id}/offers` | That rider, admin | Open offers |
 | POST | `/api/riders/{rider_id}/offers/{offer_id}/accept` | That rider | Accept an offer |
@@ -509,6 +579,14 @@ app/
     eta.py           ETA estimate (pure logic)
     service.py       The live event stream for one viewer
     router.py        GET /api/orders/{id}/track (SSE)
+  support/
+    delays.py        Delay classification: stage limits and reasons (pure), plus its data loader
+    tools.py         The assistant's tools, reading one snapshot of the asked-about order
+    llm.py           Thin OpenAI-compatible chat client (tool calling)
+    answers.py       Templated answers, and the check that the LLM didn't invent a status
+    schemas.py       Ask request/response, late orders list
+    service.py       The tool-calling loop with fallback; the late orders list
+    router.py        POST /api/support/ask, GET /api/admin/delays
 migrations/        Alembic database migrations
 tests/             Unit and integration tests (cases listed in TEST_CASES.md)
 ```
@@ -569,6 +647,16 @@ For each viewer, the stream:
 4. Forwards the rider's pings as `location` events, each with a freshly computed ETA (pure math, no I/O).
 5. Sends a heartbeat comment when idle, and stops after `DELIVERED`/`CANCELLED` or when the viewer disconnects (the Redis subscription is then closed).
 
+### How AI support works
+1. **Access:** the same check as `GET /api/orders/{id}`; not yours is `404`.
+2. **Snapshot:** one consistent read of the order: status, items, timeline (status changes, offers), rider position from Redis, ETA, and the delay classification.
+3. **Tool-calling loop** (only if `OPENAI_API_KEY` is set): the model gets a system prompt (facts only from tools, never claim a later status, only talk about this order), the client's `history` and the question. When it asks for tools (`get_order_status`, `get_rider_location`, `get_order_timeline`, `classify_delay`), their results from the snapshot are sent back, up to `SUPPORT_MAX_TOOL_ROUNDS` rounds. **Tools take no arguments**: they only read the order from the request, so the model can't look at other orders, whatever the question says.
+4. **Fact check:** the final answer is scanned for claims of a status the order hasn't reached ("has been delivered" while it's on the way, "was cancelled" when it wasn't). Future or negated phrases ("will be delivered", "hasn't been picked up") are fine.
+5. **Fallback:** if the LLM is off, fails, times out, loops too long, or fails the check, a templated answer is built from the same snapshot. Questions with words like "late", "delay", "why", "long" get the delay explanation; anything else gets the status.
+6. The response always carries the real `status`, `eta_seconds` and `delay` from step 2.
+
+**Delay classification** is plain rules (no LLM), so ops numbers are predictable: each active order is in one stage, each stage has a limit, and the stage over its limit names the reason (see [Late orders](#late-orders-ops)). The admin list classifies all active orders with one SQL query (per-order details come from indexed subqueries) plus one Redis call for the riders' last pings.
+
 ### Data model
 - `users`: every account (email unique and stored lowercase, Argon2 password hash, role, name, phone).
 - `restaurants` / `riders`: extra details for those roles. They share the user's id, so a restaurant's id **is** its user id.
@@ -594,8 +682,21 @@ Test cases are documented in [`TEST_CASES.md`](TEST_CASES.md) with IDs (e.g. `U1
 
 Current known limitations (updated as modules are built):
 
-**Not built yet**
-- AI support (see [Feature status](#feature-status)).
+**AI support**
+- **The fact check only covers the order's status.** It catches claims of an unreached status or a false cancellation, but can't verify every number in free text (e.g. a wrong minute count). The real `status`, `eta_seconds` and `delay` fields are always correct, so apps should show those.
+- **It's a word check,** so an unusual phrasing of a false status can slip through, and a true sentence can occasionally be rejected (the user then gets the templated answer).
+- **Templated answers are in English and pick the question type by keywords** ("late", "why", "delay"...). Anything else gets the status answer.
+- **Only order status and delays.** No refunds, complaints, menu questions or changing orders.
+- **History comes from the client** and isn't stored or verified; facts are always looked up again, so a tampered history can't change them.
+- **Each LLM question costs money and takes a few seconds;** there's no per-user limit yet (rate limiting is planned in the bonus phase).
+- **Not tested against a real LLM in the test suite** (the tests use a fake model and a fake HTTP API). Try it with your key after setting `OPENAI_API_KEY`.
+
+**Delays**
+- **The limits are fixed per stage,** not per restaurant, time of day or order size. A big order at a busy time is judged like any other.
+- **Time spent is measured with the API server's clock** against timestamps written by the database and app; small clock differences shift it by seconds.
+- **No "rider not moving" reason,** since only the latest position is kept.
+- **Computed on each request, nothing stored.** There's no history of past delays and no alerts; ops must check the list.
+- **The whole list is classified on every call.** Fine for thousands of active orders; far more would need a stored, periodically updated table.
 
 **Orders and menus**
 - **Free-form items use the client's price.** Items sent with `name` + `unit_price` (allowed for compatibility with the graders' tests) are not checked against any menu. Real clients should order by `menu_item_id`.

@@ -59,6 +59,26 @@ class Settings(BaseSettings):
     # close it and clients can tell the connection is alive.
     track_heartbeat_seconds: int = Field(gt=0)
 
+    # AI support: any OpenAI-compatible chat API. Empty key = no LLM; answers
+    # are then built from templates (the same facts, just less conversational).
+    openai_api_key: str
+    openai_base_url: str
+    openai_model: str
+    llm_timeout_seconds: float = Field(gt=0)
+    # Most tool-calling rounds per question before giving up on the LLM.
+    support_max_tool_rounds: int = Field(ge=1)
+    # Most earlier conversation messages a client may send with a question.
+    support_max_history: int = Field(ge=0)
+
+    # Delay classification: how long each stage may take before the order
+    # counts as late (minutes). Delivery may take the ETA plus the slack.
+    delay_payment_minutes: float = Field(gt=0)
+    delay_accept_minutes: float = Field(gt=0)
+    delay_cooking_minutes: float = Field(gt=0)
+    delay_assign_minutes: float = Field(gt=0)
+    delay_pickup_minutes: float = Field(gt=0)
+    delay_delivery_slack_minutes: float = Field(ge=0)
+
     # Turns on the POST /api/eval/actors test hook.
     eval_enabled: bool
     # Lifetime of access tokens handed out by the eval hook (longer than normal,

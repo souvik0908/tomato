@@ -57,6 +57,15 @@
   - Events: `snapshot` on connect, then `status` and `location` (each with the ETA), and a heartbeat comment every `TRACK_HEARTBEAT_SECONDS` (15) when nothing else is sent.
   - On `DELIVERED`/`CANCELLED` the final `status` event is sent and the stream closes. Connecting to a finished order gives one snapshot and closes.
   - Push, not polling: status changes and rider assignment are published on the Redis channel `order:<id>:events`; locations come from the existing `rider:<id>:location` channel.
+- **AI support (chosen by user):**
+  - `POST /api/support/ask` with `{order_id, question, history}`. `order_id` is required. Anyone who can view the order may ask; others get `404`.
+  - Multi-turn: the client sends up to `SUPPORT_MAX_HISTORY` (10) earlier messages (`user`/`assistant`, each up to 2000 chars); the question is up to 1000 chars. One order per conversation. Facts are always re-fetched by tools, never taken from history.
+  - LLM: OpenAI-compatible (`OPENAI_API_KEY`, `OPENAI_BASE_URL`, `OPENAI_MODEL`, default gpt-4o-mini). The user adds the key; while it's empty, or if the LLM fails, templated answers built from the same tools are returned. Verified end to end against Groq (`openai/gpt-oss-120b`), which the user supplied.
+  - Tools take no arguments and only read the order from the request, so the model can't look at other orders.
+  - Guardrail: the prompt forbids stating anything not in tool output, and the server checks the answer. If it claims a status the order hasn't reached (e.g. "delivered" while on the way) or "cancelled" when it isn't, the templated answer is used instead.
+  - Response: `answer`, `answered_by` (`llm`/`fallback`), `order_id`, `status`, `eta_seconds`, `delay`, `tools_used`. The facts come from the server, not the model.
+  - Delays: a time limit per stage, in `.env` (pay 10 min, restaurant accepts 5, cooking 20, finding a rider 5, pickup 10, delivery = ETA + 10). The stage over its limit gives the reason: `PAYMENT_PENDING`, `RESTAURANT_SLOW_TO_ACCEPT`, `KITCHEN_SLOW`, `NO_RIDER_AVAILABLE`, `RIDER_OFFERS_DECLINED`, `RIDER_SLOW_TO_PICKUP`, `DELIVERY_SLOW`, `RIDER_OFFLINE`; otherwise `ON_TIME`. No "rider not moving" reason (no position history).
+  - Ops: admin-only `GET /api/admin/delays` lists active orders that are late right now, with reasons, computed on request (nothing stored).
 - Validation errors return `422` (FastAPI default) with code `VALIDATION_ERROR`.
 
 ## Proposed stack
@@ -121,7 +130,7 @@ tests/              # unit + integration (dispatch races)
      - Any zero-row update rolls back the transaction with `409`. This guarantees one rider per order and never exceeding capacity.
   6. `DELIVERED`/`CANCELLED` decrements `active_load`.
 - **Tracking (M5):** The SSE stream sends an initial snapshot, then `status`, `location` and `eta` events via the Redis channel `order:<id>`. ETA is haversine distance (rider → restaurant → customer, depending on status) divided by average speed, times a surge/traffic factor, recomputed on each ping. Heartbeats every 15s.
-- **AI support (M7):** Tools: `get_order(id)`, `get_rider_location(order_id)`, `get_order_timeline(id)`, `classify_delay(id)`. The system prompt forbids stating anything that isn't in tool output. Without an LLM key, an intent-router plus templated answers is used from the same tools. The delay classifier is rule-based over the timeline (`RESTAURANT_SLOW`, `NO_RIDER_AVAILABLE`, `RIDER_OFFERS_DECLINED`, `PAYMENT_PENDING`, `RIDER_STATIONARY`, `LONG_DISTANCE`, `ON_TIME`) and is exposed to admins at `GET /api/admin/delays`.
+- **AI support (M7):** Tools (bound to the asked-about order): `get_order_status`, `get_rider_location`, `get_order_timeline`, `classify_delay`. The system prompt forbids stating anything that isn't in tool output, and the server rejects answers claiming a status the order hasn't reached. Without an LLM key (or if it fails), templated answers are built from the same tools. The delay classifier is rule-based over the timeline (see the AI support decisions above) and is exposed to admins at `GET /api/admin/delays`.
 
 ---
 
@@ -181,9 +190,9 @@ tests/              # unit + integration (dispatch races)
 - [x] ETA service
 
 ### Phase 7 — AI support (M7)
-- [ ] `POST /api/support/ask` with tool-calling loop
-- [ ] Grounding guardrails and a deterministic fallback
-- [ ] Delay classifier and admin endpoint
+- [x] `POST /api/support/ask` with tool-calling loop (multi-turn)
+- [x] Grounding guardrails and a deterministic fallback
+- [x] Delay classifier and admin endpoint
 
 ### Phase 8 — Tests & simulator (G1, G2)
 - [ ] Unit: state machine, signature verification, ETA, idempotency

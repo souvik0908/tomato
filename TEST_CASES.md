@@ -251,3 +251,40 @@ Setup for most cases: eval actors near a random spot; rider 0 online 500 m south
 | I6.12 | Only this order's rider | assigned order, stream open | rider 1 pings; rider 0 pings | the next event is rider 0's location | M5 |
 | I6.13 | Old updates skipped | ACCEPTED order, stream open | publish stale PLACED and duplicate ACCEPTED, then restaurant marks READY | the next event is READY | M5 (ordering) |
 | I6.14 | Disconnect cleans up | stream open | close it | the order channel's subscriber count goes from 1 to 0 | Scalability |
+
+---
+
+## Phase 7 — AI support and delays (M7)
+
+No test ever calls a real LLM: an autouse fixture empties `OPENAI_API_KEY` and makes any LLM call fail the test. LLM tests install a scripted fake model that plays back replies (tool calls, then text) and records what it was sent. Delay tests make orders "old" by moving their timestamps back. Unit tests use the default limits (pay 10, accept 5, cooking 20, rider 5, pickup 10 min, delivery ETA + 10).
+
+### Unit test cases
+
+| ID | Function | Input | Expected | Covers |
+|---|---|---|---|---|
+| U7.1 | `classify` | each stage (unpaid, paid, ACCEPTED, READY without/with rider) one minute under and over its limit | `ON_TIME`, then `PAYMENT_PENDING` / `RESTAURANT_SLOW_TO_ACCEPT` / `KITCHEN_SLOW` / `NO_RIDER_AVAILABLE` / `RIDER_SLOW_TO_PICKUP`, with stage, minutes and limit | M7 (delays) |
+| U7.2 | `classify` | READY, no rider, 2 declined offers, over the limit | `RIDER_OFFERS_DECLINED` | M7 |
+| U7.3 | `classify` | PICKED_UP, 2 km trip | limit = travel time + 10 min; just under on time, just over `DELIVERY_SLOW` | M7 |
+| U7.4 | `classify` | READY with rider / PICKED_UP, rider offline; late vs within the limit | `RIDER_OFFLINE`; `ON_TIME` | M7 |
+| U7.5 | `classify` | paid 2 min ago after an hour unpaid; rider accepted 3 min ago after 30 min READY; DELIVERED/CANCELLED | clocks of 2 and 3 min; finished orders not classified | M7 |
+| U7.6 | `invents_status` | 19 sentences against real statuses, e.g. "has been delivered" while PICKED_UP, "will be delivered", "hasn't picked it up", "has picked up" while READY | only claims of an unreached status (or a false cancellation) are flagged; future, negated and past-stage sentences pass | M7 (never invent) |
+| U7.7 | `fallback_answer` | "Where is my order?" / "Why is it so late??" / on-time order | status sentence; reason sentence + `classify_delay` used; "No delays so far." | M7 |
+| U7.8 | `AskRequest` | question 1001 chars or blank; 11 history messages; a `system` role in history; a 2001-char message | all rejected; 10 messages accepted; question trimmed | Validation, prompt injection |
+| U7.9 | `llm.chat` | fake HTTP API returning a tool call, then text | request to `<base>/chat/completions` with model, temperature 0, messages, 4 tools; tool calls and text read back | LLM wrapper |
+
+### Integration test cases
+
+| ID | Scenario | Setup | Steps | Expected | Covers |
+|---|---|---|---|---|---|
+| I7.1 | Who may ask | paid order; another customer | no token; stranger; unassigned rider; unknown order; customer, restaurant, admin | `401`; `404 ORDER_NOT_FOUND` ×3; `200` ×3 | M1, M7 |
+| I7.2 | Templated answer | ACCEPTED order, no LLM key | "Where is my order?" | `fallback`, status ACCEPTED, "... is preparing your order.", tools `get_order_status`+`get_rider_location`, delay `ON_TIME`/cooking/limit 20 | M7 |
+| I7.3 | Why late, templated | unpaid order placed 15 min ago | "Why is it late?" | delay late `PAYMENT_PENDING`; answer starts with the payment sentence; `classify_delay` used | M7 |
+| I7.4 | ETA in the answer | rider accepted | ask | status READY, `eta_seconds` > 0, answer gives the same minutes | M5, M7 |
+| I7.5 | LLM through tools | PICKED_UP order, fake model: 2 tool calls then text | ask | `llm`, the model's text, `tools_used` in order; the model received the real status, order id and ETA in tool results; system prompt names the role | M7 (tool calls) |
+| I7.6 | Invented status replaced | ACCEPTED order; fake model says "has been delivered" | ask | `fallback`, templated answer, status ACCEPTED | M7 (never invent) |
+| I7.7 | LLM failure | fake model raises a timeout | ask | `200`, `fallback` | M7 |
+| I7.8 | Endless tool calls | `SUPPORT_MAX_TOOL_ROUNDS=3`; model only calls tools | ask | model called exactly 3 times; `fallback` | M7 |
+| I7.9 | Conversation | 2 history messages; model calls `classify_delay` and an unknown tool | ask "And is it late?"; then 11 history messages | model got system, history (in order), question; unknown tool gets an error result; only real tools listed; 11 messages `422` | M7 (multi-turn) |
+| I7.10 | Admin delays | unpaid 12 min; ACCEPTED 40 min; on time; delivered long ago | `GET /api/admin/delays`; `?reason=KITCHEN_SLOW`; `?limit=1` | the two late ones with reasons, most overdue first; on-time and finished not listed; filter and limit work | M7 (ops) |
+| I7.11 | Rider reasons | READY, rider rejected, 8 min; rider assigned 15 min ago and offline | list | `RIDER_OFFERS_DECLINED`; `RIDER_OFFLINE` with the rider id | M7 |
+| I7.12 | Admin only | customer, restaurant, no token, bad params | list | `403`, `403`, `401`; `reason=BORED`, `limit=0`, `limit=501` → `422` | M1 |
