@@ -38,6 +38,9 @@ _CLAIM = (
     r"(?:\bhas been|\bhave been|\bhad been|\bhas|\bhave|\bhad|\bwas|\bis|\bgot|'s)\s+"
     r"(?:already\s+|now\s+|just\s+)?"
 )
+# "Once it's ready, a rider...", "when it's picked up..." describe the future, not a
+# claim about now; such clauses (up to the next punctuation) are left out of the check.
+_CONDITION = re.compile(r"\b(?:once|when|after|as soon as|if|until|before)\b[^.,;!?]*", re.I)
 
 
 def _impossible_statuses(actual: OrderStatus) -> list[OrderStatus]:
@@ -49,6 +52,7 @@ def _impossible_statuses(actual: OrderStatus) -> list[OrderStatus]:
 
 
 def invents_status(answer: str, actual: OrderStatus) -> bool:
+    answer = _CONDITION.sub("", answer)
     for status in _impossible_statuses(actual):
         if status in _WORDS and re.search(_CLAIM + _WORDS[status] + r"\b", answer, re.I):
             return True

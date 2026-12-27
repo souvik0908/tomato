@@ -221,5 +221,7 @@ tests/              # unit + integration (dispatch races)
 - [x] README: architecture diagram, run locally, env vars, SSE contract, state machine, race-safety explanation, deployment
 - [x] Dockerfile + `render.yaml` (free tier: web with the worker inside + Postgres + Key Value); `EVAL_ENABLED=true`, `WEBHOOK_SECRET=whsec_aiopen_r2_test`. Checked locally: image builds, migrations run on an empty database, simulator 20/20 delivered, smoke script passes, rate limiting uses `X-Forwarded-For`
 - [x] `scripts/smoke.py`: one order through the exact public contract
-- [ ] Public GitHub repo, Render Blueprint deploy
-- [ ] Smoke test the deployed URL against the exact test-hook contract
+- [x] Live demo (user request): `start.ps1` starts Postgres, Redis, migrations, the API with the worker, then `scripts/demo.py`. Decided: a browser page (map, one panel per user, hand-off log), a busy run (20 orders, 10 riders), users really registered and logged in, PowerShell. Panels are filled with each user's own token; the page only displays. No API changes.
+- [x] Public GitHub repo (github.com/souvik0908/tomato), Render Blueprint deploy (https://tomato-api-m5hr.onrender.com)
+- [x] Smoke test the deployed URL against the exact test-hook contract: 17/17 checks pass; simulator 30 orders / 15 riders all delivered, all checks pass; AI support answered by the LLM (OpenRouter)
+- [x] Submission checklist (user request). Decided: fixed test logins (customer, restaurant with menu, rider) created at startup with one published password (`DEMO_ACCOUNTS_ENABLED`, `DEMO_PASSWORD`); the admin password stays private (Render's Environment tab). Architecture, how-it-works, data model and limitations moved from the README into `ARCHITECTURE.md` (plus a system diagram, an order sequence diagram, an ER diagram and a trade-offs table); the README keeps a summary and link. AI usage log left to the user.

@@ -109,6 +109,10 @@ class Settings(BaseSettings):
     eval_spread_meters: int
     # Most actors of each type (riders, restaurants, customers) one eval request may create.
     eval_max_actors_per_type: int
+    # Fixed demo logins (a customer, a restaurant, a rider) created at startup, for
+    # reviewers of a deployment. They all use DEMO_PASSWORD, which is meant to be public.
+    demo_accounts_enabled: bool
+    demo_password: str = Field(min_length=8)
 
     @field_validator("dispatch_retry_seconds")
     @classmethod

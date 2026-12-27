@@ -18,6 +18,7 @@ from app.config import settings
 from app.db import SessionLocal, engine
 from app.dispatch.router import router as dispatch_router
 from app.errors import error_response, register_error_handlers
+from app.eval.demo_accounts import ensure_demo_accounts
 from app.eval.router import router as eval_router
 from app.menu.router import router as menu_router
 from app.orders.router import router as orders_router
@@ -36,6 +37,8 @@ async def lifespan(app: FastAPI):
     # Runs once when the server starts.
     async with SessionLocal() as session:
         await ensure_admin_exists(session)
+        if settings.demo_accounts_enabled:
+            await ensure_demo_accounts(session)
 
     # Optionally run the queue worker in this process (one service instead of two).
     # It still runs jobs in the background, never inside a request.

@@ -130,6 +130,11 @@ def test_finished_orders_are_not_classified(status):
         (OrderStatus.CANCELLED, "It has been delivered.", True),
         (OrderStatus.DELIVERED, "It was delivered at 12:30.", False),
         (OrderStatus.DELIVERED, "It was cancelled.", True),
+        # Conditions talk about the future (seen from a real model's answer).
+        (OrderStatus.ACCEPTED, "It's being prepared. Once it's ready, a rider will be assigned.",
+         False),
+        (OrderStatus.READY, "When it's picked up, you can follow the rider live.", False),
+        (OrderStatus.ACCEPTED, "It's ready, so once a rider arrives it will leave.", True),
     ],
 )
 def test_status_guard(actual, answer, invented):  # U7.6

@@ -120,6 +120,12 @@ services:
       - key: EVAL_MAX_ACTORS_PER_TYPE
         value: "200"
 
+      # Test logins for reviewers (listed in the README, so the password is public).
+      - key: DEMO_ACCOUNTS_ENABLED
+        value: "true"
+      - key: DEMO_PASSWORD
+        value: tomato-demo-123
+
   - type: keyvalue
     name: tomato-redis
     plan: free
