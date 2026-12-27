@@ -307,3 +307,28 @@ Unit tests for the state machine, signatures, ETA and idempotency were written i
 | I8.6 | Simulator, small | in-process app, real worker | `simulate()` with 8 orders, 4 riders, capacity 2, 600x speed | no errors; 8 placed and delivered; 8 assignment times; all checks pass | G2 |
 
 The full simulator run (200 orders, 100 riders) is run by hand; see README "Simulator".
+
+---
+
+## Phase 9 — Bonus: rate limiting, batching, surge
+
+Rate limiting stays on in every test (an autouse fixture sets limits no test reaches), so every request, including live tracking streams, passes through the middleware. Rate limit tests lower the limits and use fresh users or their own client IP; if a minute is about to end, they wait for the next one.
+
+### Unit test cases
+
+| ID | Function | Input | Expected | Covers |
+|---|---|---|---|---|
+| U9.1 | `rule_for` | login, register, refresh, ping, offers, support ask, admin, orders, track, webhook, eval, /health, /docs, /openapi.json | `auth` (per IP) / `pings` / `support` / `general`; webhook, eval and non-`/api` paths not limited | Rate limiting |
+| U9.2 | `caller` | valid token in header; in `?token=`; none; bad token; expired token; valid token on an auth rule; no client | `user:<id>` twice, then `ip:<address>` ×4, `ip:unknown` | Rate limiting |
+
+### Integration test cases
+
+| ID | Scenario | Setup | Steps | Expected | Covers |
+|---|---|---|---|---|---|
+| I9.1 | General limit per user | general 3/min; two customers | 4 requests by the first, 1 by the second | `X-RateLimit-Remaining` 2, 1, 0; 4th `429 RATE_LIMITED` with `Retry-After` 1..60 and details; second user unaffected | Rate limiting |
+| I9.2 | Separate groups | pings 2/min, general 100 | 3 pings, then `GET /api/auth/me` | `200, 200, 429`; `/me` still `200` with limit 100 | Rate limiting |
+| I9.3 | Login per IP | auth 2/min; two client IPs | 2 wrong logins, then a third with another email and a valid token; other IP | `401, 401, 429` (group auth); other IP `401` | Rate limiting |
+| I9.4 | No token: by IP | general 2/min; new IP | 2 requests without a token, 1 with a bad token | `401, 401`, then `429` | Rate limiting |
+| I9.5 | Not limited | general 1, auth 1 | webhook, eval hook, /health, /openapi.json, 3 times each | never `429`, no rate limit headers | Test hooks |
+| I9.6 | Redis down | general 1; Redis calls raise | 3 requests | all go through, no rate limit headers | Fail open |
+| I9.7 | Switched off | `RATE_LIMIT_ENABLED=false`, general 1 | 3 requests | no `429`, no headers | Config |

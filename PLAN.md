@@ -73,6 +73,10 @@
   - Time: real 5 s pings and real dispatch; `--speed` (default 10) speeds up rider movement and cooking; orders spread over `--ramp` (60 s). A default run takes about 5 minutes.
   - Output: console summary (delivered/stuck, READY→accepted p50/p95/max, offers, errors) and four checks (no order to two riders, no rider over capacity, server agrees on every rider, all delivered). Exit code `1` on failure.
   - A small run (8 orders, 4 riders, 600x speed, real worker) is part of the test suite.
+- **Bonus (chosen by user):** built in this order, each reviewed separately: rate limiting, batching, surge. The simulator will count batched and surge orders.
+  - Rate limiting: Redis fixed one-minute windows, per user from the access token (per IP without one). Separate groups: general 300/min, location pings 30/min, support ask 10/min, login/register 20/min per IP. Not limited: payment webhook, eval hook, /docs, /health. `429 RATE_LIMITED` with `Retry-After` and `X-RateLimit-*` headers. Redis down: let requests through. `RATE_LIMIT_ENABLED` switch. Plain ASGI middleware, so SSE streams pass through.
+  - Batching: a rider still heading to pick up their first order may get a second if its restaurant is within `BATCH_PICKUP_METERS` (500) of the first and its drop adds at most `BATCH_MAX_DETOUR_METERS` (1500). Order of choice: a rider with a matching batch, then the nearest idle rider; busy riders without a match aren't offered.
+  - Surge: at dispatch, READY orders waiting within 3 km of the restaurant ÷ free online riders within 3 km; at `SURGE_RATIO` (1.5) or more, one extra wider radius is searched. No other effects.
 - Validation errors return `422` (FastAPI default) with code `VALIDATION_ERROR`.
 
 ## Proposed stack
@@ -209,7 +213,7 @@ tests/              # unit + integration (dispatch races)
 ### Phase 9 — Bonus
 - [ ] Batching: offer a second order to a rider already carrying one if the pickup is near and the drop is roughly on route (capacity permitting)
 - [ ] Surge: demand/supply ratio per zone widens the radius, raises the ETA factor and prioritises lower-load riders
-- [ ] Rate limiting (Redis fixed-window middleware per token/IP), with a higher limit for location pings
+- [x] Rate limiting (Redis fixed-window middleware per token/IP), with separate groups for pings, support, login/register
 
 ### Phase 10 — Docs & deploy
 - [ ] README: architecture diagram, run locally, env vars, SSE contract, state machine, race-safety explanation

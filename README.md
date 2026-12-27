@@ -23,7 +23,8 @@ The full brief is in [`REQUIREMENTS.md`](REQUIREMENTS.md), and the build plan an
 | Live tracking over SSE with ETA | M5 | Done |
 | AI support + delay classification | M7 | Done |
 | Dispatch race tests, simulator (200 orders, 100 riders) | G1, G2 | Done |
-| Batching, surge, rate limiting | Bonus | Not started |
+| Rate limiting (per user/IP, per endpoint group) | Bonus | Done |
+| Batching, surge | Bonus | Not started |
 
 ---
 
@@ -90,6 +91,11 @@ Every setting is required. The app refuses to start and names any missing variab
 | `DELAY_ASSIGN_MINUTES` | A READY order without a rider is late after this | `5` |
 | `DELAY_PICKUP_MINUTES` | An assigned order not picked up is late after this | `10` |
 | `DELAY_DELIVERY_SLACK_MINUTES` | A picked-up order is late after its trip ETA plus this | `10` |
+| `RATE_LIMIT_ENABLED` | Turns rate limiting on or off | `true` |
+| `RATE_LIMIT_DEFAULT_PER_MINUTE` | Requests per minute per user (or IP without a token), for everything not listed below | `300` |
+| `RATE_LIMIT_PINGS_PER_MINUTE` | Rider location pings per minute per rider | `30` |
+| `RATE_LIMIT_SUPPORT_PER_MINUTE` | AI support questions per minute per user | `10` |
+| `RATE_LIMIT_AUTH_PER_MINUTE` | Login and register attempts per minute per IP | `20` |
 | `EVAL_ENABLED` | Turns on the `POST /api/eval/actors` test hook | `true` for local testing, `false` in real production |
 | `EVAL_TOKEN_MINUTES` | Lifetime of access tokens handed out by the eval hook | `1440` (24 hours) |
 | `EVAL_SPREAD_METERS` | Eval restaurants are placed randomly within this distance of `near` | `2000` |
@@ -528,8 +534,29 @@ Every error, from any endpoint, has the same shape:
 | 422 | `ITEM_NOT_IN_RESTAURANT` | A `menu_item_id` isn't on this restaurant's menu (`details.not_in_restaurant`) |
 | 422 | `ITEM_UNAVAILABLE` | A menu item is switched off (`details.unavailable`) |
 | 422 | `AMOUNT_MISMATCH` | Payment amount differs from the order total (`details.expected`, `details.received`) |
+| 429 | `RATE_LIMITED` | Too many requests this minute (`Retry-After` header; `details.group`, `details.limit_per_minute`, `details.retry_after_seconds`) |
 | 500 | `INTERNAL_ERROR` | Unexpected server error (internal details are never exposed) |
 | 503 | `SERVICE_UNAVAILABLE` | Health check: Postgres or Redis unreachable |
+
+### Rate limits
+Requests are counted per minute, per caller, in four separate groups:
+
+| Group | Endpoints | Counted per | Limit (default) |
+|---|---|---|---|
+| auth | `POST /api/auth/login`, `POST /api/auth/register` | IP | 20/min |
+| pings | `POST /api/riders/{id}/location` | user | 30/min (riders send 12) |
+| support | `POST /api/support/ask` | user | 10/min |
+| general | every other `/api/...` request | user | 300/min |
+
+"User" is the user in a valid access token (header, or `?token=` on the tracking stream); requests without one are counted by IP. Not limited: the payment webhook, the eval hook, `/docs`, `/health`.
+
+Every limited response carries `X-RateLimit-Limit` and `X-RateLimit-Remaining`. Over the limit:
+```
+HTTP/1.1 429 Too Many Requests
+Retry-After: 37
+{"error": {"code": "RATE_LIMITED", "message": "Too many requests. Try again in 37 s.",
+           "details": {"group": "pings", "limit_per_minute": 30, "retry_after_seconds": 37}}}
+```
 
 ### Endpoints available now
 | Method | Path | Auth | Description |
@@ -571,6 +598,7 @@ app/
   worker.py        The arq worker: job functions and scheduled jobs
   config.py        Settings, all read from environment variables / .env
   errors.py        AppError, one consistent error format, error docs helper
+  rate_limit.py    Per-minute request limits per caller and endpoint group (Redis)
   db.py            Postgres connection pool, per-request sessions (SessionDep)
   redis_client.py  Shared Redis client
   geo.py           Distance and random-point helpers
@@ -738,7 +766,7 @@ Current known limitations (updated as modules are built):
 - **Templated answers are in English and pick the question type by keywords** ("late", "why", "delay"...). Anything else gets the status answer.
 - **Only order status and delays.** No refunds, complaints, menu questions or changing orders.
 - **History comes from the client** and isn't stored or verified; facts are always looked up again, so a tampered history can't change them.
-- **Each LLM question costs money and takes a few seconds;** there's no per-user limit yet (rate limiting is planned in the bonus phase).
+- **Each LLM question costs money and takes a few seconds.** Each user may ask 10 per minute (`RATE_LIMIT_SUPPORT_PER_MINUTE`), but there's no daily budget.
 - **Not tested against a real LLM in the test suite** (the tests use a fake model and a fake HTTP API). Try it with your key after setting `OPENAI_API_KEY`.
 
 **Delays**
@@ -789,7 +817,6 @@ Current known limitations (updated as modules are built):
 - **No "go offline" button.** A rider goes offline only by not pinging for 60 s.
 - **Late pings can overwrite newer ones.** The last ping to *arrive* wins; a delayed older ping could briefly move a rider back. Client timestamps are ignored.
 - **Online time uses the API server's clock.** With several API instances, their clocks must be in sync (normal on hosting platforms).
-- **No rate limit on pings yet** (planned in the bonus phase).
 - **Latitude is limited to ±85.05°**, a Redis GEO limit (no city is affected).
 - **Deployment is not set up yet.** It will target Render; on the free tier there are no background workers and web services sleep after about 15 minutes idle (details in `PLAN.md`).
 
@@ -798,7 +825,7 @@ Current known limitations (updated as modules are built):
 - **Access tokens can't be revoked early.** Logout revokes the refresh token, but the current access token keeps working until it expires (at most `JWT_ACCESS_MINUTES`). The same applies to a deleted account. This is the trade-off for checking tokens without a database query.
 - **No refresh token reuse detection.** If a stolen refresh token is used, we don't revoke the rest of that user's tokens.
 - **No email verification, password reset, profile update or account deletion** endpoints.
-- **No rate limiting on login yet** (planned in the bonus phase), so password guessing isn't throttled.
+- **Login throttling is per IP only** (20 attempts a minute). Someone guessing from many IPs isn't slowed down, and there's no lockout per account.
 - **Used and expired refresh tokens are never deleted**, so the `refresh_tokens` table keeps growing. A periodic cleanup job can be added with the queue.
 - **One admin, from config.** Changing `ADMIN_PASSWORD` later does not update an existing admin account.
 
@@ -806,6 +833,13 @@ Current known limitations (updated as modules are built):
 - Eval actors get a random password that is never shown, so they can't log in by password; they use the returned tokens (and refresh tokens).
 - Eval riders start online but still go offline after 60 s without pings. A grader that waits longer than that before dispatching must have the riders ping.
 - At most `EVAL_MAX_ACTORS_PER_TYPE` actors of each type per request (200 by default).
+
+**Rate limiting**
+- **Fixed one-minute windows.** Simple and one Redis call per request, but a caller can fit up to twice the limit around a minute boundary (e.g. 300 at 12:00:59 and 300 at 12:01:00).
+- **Behind a proxy, the IP must come from the proxy.** On Render, uvicorn must trust the forwarded client IP (`--forwarded-allow-ips`), otherwise every anonymous caller looks like the proxy and shares one allowance. This is set up in the deploy phase.
+- **A stolen or shared token shares one allowance;** there's no separate per-IP cap for logged-in users.
+- **If Redis is down, nothing is limited** (requests go through, a warning is logged).
+- **Graders' tests:** if they register many users from one machine rather than using the eval hook, 20 registrations a minute per IP could block them. Raise `RATE_LIMIT_AUTH_PER_MINUTE` on the deployment if needed.
 
 **Simulator**
 - **Riders move in straight lines** at a fixed speed, and every rider accepts every offer, so rejections and offer timeouts are not exercised (the tests cover those).

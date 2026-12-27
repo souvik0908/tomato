@@ -1,7 +1,7 @@
 """
 Tomato API entry point.
 
-Creates the FastAPI app, registers the error handlers and routers.
+Creates the FastAPI app, registers the error handlers, rate limiting and routers.
 Run locally with:  uv run uvicorn app.main:app --reload --port 8010
 OpenAPI docs are served at /docs.
 """
@@ -23,6 +23,7 @@ from app.menu.router import router as menu_router
 from app.orders.router import router as orders_router
 from app.payments.router import router as payments_router
 from app.queue import close_queue
+from app.rate_limit import RateLimitMiddleware
 from app.redis_client import redis
 from app.riders.router import router as riders_router
 from app.support.router import router as support_router
@@ -58,6 +59,7 @@ app = FastAPI(
 )
 
 register_error_handlers(app)
+app.add_middleware(RateLimitMiddleware)
 app.include_router(auth_router)
 app.include_router(orders_router)
 app.include_router(tracking_router)

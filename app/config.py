@@ -79,6 +79,14 @@ class Settings(BaseSettings):
     delay_pickup_minutes: float = Field(gt=0)
     delay_delivery_slack_minutes: float = Field(ge=0)
 
+    # Rate limiting: requests per minute per caller, per group (see app/rate_limit.py).
+    rate_limit_enabled: bool
+    rate_limit_default_per_minute: int = Field(ge=1)
+    rate_limit_pings_per_minute: int = Field(ge=1)
+    rate_limit_support_per_minute: int = Field(ge=1)
+    # Login and register, counted per IP.
+    rate_limit_auth_per_minute: int = Field(ge=1)
+
     # Turns on the POST /api/eval/actors test hook.
     eval_enabled: bool
     # Lifetime of access tokens handed out by the eval hook (longer than normal,

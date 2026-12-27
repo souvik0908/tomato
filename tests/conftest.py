@@ -92,6 +92,15 @@ async def clean_test_data(prepare_test_databases):
     yield
 
 
+@pytest.fixture(autouse=True)
+def roomy_rate_limits(monkeypatch):
+    """Rate limiting stays on in every test (so every request goes through it),
+    but with limits no test reaches. Rate limit tests lower them again."""
+    monkeypatch.setattr(settings, "rate_limit_enabled", True)
+    for group in ("default", "pings", "support", "auth"):
+        monkeypatch.setattr(settings, f"rate_limit_{group}_per_minute", 1_000_000)
+
+
 @pytest.fixture
 async def client():
     """HTTP client that calls the app in-process (no server needed)."""
